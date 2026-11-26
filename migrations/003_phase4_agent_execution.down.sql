@@ -1,0 +1,11 @@
+-- Phase 4 Down Migration
+DROP TABLE IF EXISTS workflow_evaluations;
+DROP TABLE IF EXISTS local_index_metadata;
+DROP TABLE IF EXISTS scheduled_operations;
+DROP TABLE IF EXISTS approval_requests;
+DROP TABLE IF EXISTS tool_invocations;
+DROP TABLE IF EXISTS file_change_history;
+DROP TABLE IF EXISTS authorized_workspaces;
+DROP TABLE IF EXISTS agent_execution_steps;
+DROP TABLE IF EXISTS agent_executions;
+DROP TABLE IF EXISTS agents;

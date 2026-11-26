@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mindmesh-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-mindmesh}
+      POSTGRES_USER: ${PGUSER:-mindmesh_user}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-mindmesh_password}
+    ports:
+      - "${PGPORT:-5432}:5432"
+    volumes:
+      - mindmesh_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-mindmesh_user} -d ${PGDATABASE:-mindmesh}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  mindmesh_pgdata:
+    name: mindmesh_pgdata
