@@ -86,6 +86,11 @@ interface AppContextValue {
   setActiveView: (view: AppViewMode) => void;
   memoryTab: MemoryTab;
   setMemoryTab: (tab: MemoryTab) => void;
+  selectedWorkflowRunId: string | null;
+  setSelectedWorkflowRunId: (runId: string | null) => void;
+  openWorkflowRun: (runId: string) => void;
+  openPromptPlanner: () => void;
+  openAssistantPane: (providerId: ProviderId) => Promise<void>;
 
   // Database status
   dbStatus: DatabaseStatus | null;
@@ -99,6 +104,7 @@ interface AppContextValue {
   createProject: (name: string, description?: string, goal?: string) => Promise<void>;
   renameProject: (id: string, name: string) => Promise<void>;
   deleteProject: (id: string) => Promise<void>;
+  refreshProjectsAfterPurge: (deletedProjectId: string) => Promise<void>;
   setActiveProject: (id: string) => Promise<void>;
   toggleProvider: (providerId: ProviderId) => Promise<void>;
   removeProvider: (providerId: ProviderId) => Promise<void>;
@@ -301,6 +307,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Phase 2 Navigation & DB State
   const [activeView, setActiveView] = useState<AppViewMode>('workspace');
   const [memoryTab, setMemoryTab] = useState<MemoryTab>('overview');
+  const [selectedWorkflowRunId, setSelectedWorkflowRunId] = useState<string | null>(null);
   const [dbStatus, setDbStatus] = useState<DatabaseStatus | null>(null);
   const [dbProjectOverview, setDbProjectOverview] = useState<ProjectOverviewData | null>(null);
   const [docStatus, setDocStatus] = useState<DocumentationStatus | null>(null);
@@ -415,9 +422,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0] || null;
 
   // Actions
-  const createProject = useCallback(async (name: string) => {
+  const createProject = useCallback(async (name: string, description?: string, goal?: string) => {
     if (!api) return;
-    const newProj = await api.createProject(name);
+    const newProj = await api.createProject(name, description, goal);
     const updated = await api.getProjects();
     setProjects(updated);
     setActiveId(newProj.id);
@@ -438,6 +445,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setProjects(updated);
     setActiveId(newActiveId);
   }, [api]);
+
+  const refreshProjectsAfterPurge = useCallback(async (deletedProjectId: string) => {
+    if (!api) return;
+    const updated = await api.getProjects();
+    const remaining = updated.filter(p => p.id !== deletedProjectId);
+    setProjects(remaining);
+    const nextActiveId =
+      activeProjectId === deletedProjectId
+        ? remaining[0]?.id || ''
+        : activeProjectId;
+    if (nextActiveId) {
+      await api.setActiveProject(nextActiveId).catch(() => {});
+    }
+    setActiveId(nextActiveId);
+    setSelectedWorkflowRunId(null);
+    setDbProjectOverview(null);
+  }, [api, activeProjectId]);
 
   const setActiveProject = useCallback(async (id: string) => {
     if (!api) return;
@@ -568,6 +592,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     setActiveView(view);
   }, [api]);
+
+  const openWorkflowRun = useCallback((runId: string) => {
+    api?.updatePaneLayout({} as Record<ProviderId, PaneBounds>);
+    setSelectedWorkflowRunId(runId);
+    setMemoryTab('orchestration');
+    setActiveView('memory');
+  }, [api]);
+
+  const openPromptPlanner = useCallback(() => {
+    api?.updatePaneLayout({} as Record<ProviderId, PaneBounds>);
+    setMemoryTab('orchestration');
+    setActiveView('memory');
+  }, [api]);
+
+  const openAssistantPane = useCallback(async (providerId: ProviderId) => {
+    if (activeProject && api && !activeProject.selectedProviders.includes(providerId)) {
+      let nextSelected = [...activeProject.selectedProviders];
+      if (nextSelected.length >= MAX_PANES) {
+        nextSelected = [...nextSelected.slice(0, MAX_PANES - 1), providerId];
+      } else {
+        nextSelected.push(providerId);
+      }
+      let nextLayout: PaneLayout = 'single';
+      if (nextSelected.length === 2) nextLayout = 'split-2';
+      if (nextSelected.length >= 3) nextLayout = 'split-3';
+      const updated = await api.updateProjectSettings(activeProject.id, {
+        selectedProviders: nextSelected,
+        paneLayout: nextLayout
+      });
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    }
+    setActiveView('workspace');
+  }, [activeProject, api]);
 
   const openAssistantPicker = useCallback(() => {
     api?.updatePaneLayout({} as Record<ProviderId, PaneBounds>);
@@ -1277,6 +1334,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setActiveView: handleSetActiveView,
         memoryTab,
         setMemoryTab,
+        selectedWorkflowRunId,
+        setSelectedWorkflowRunId,
+        openWorkflowRun,
+        openPromptPlanner,
+        openAssistantPane,
         dbStatus,
         refreshDbStatus,
         retryDbConnection,
@@ -1286,6 +1348,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         createProject,
         renameProject,
         deleteProject,
+        refreshProjectsAfterPurge,
         setActiveProject,
         toggleProvider,
         removeProvider,

@@ -10,7 +10,14 @@ import {
   ContextRetrievalPackage,
   ProviderId,
   FactType,
-  ArtifactType
+  ArtifactType,
+  StepExecutionRecord,
+  ExecutionEvidenceRecord,
+  StepRetryAuthorization,
+  ExecutionArtifact,
+  ProviderHealthDto,
+  ProviderModelInfoDto,
+  StepContextPreviewDto
 } from '../../../shared/types';
 import { PROVIDER_LIST } from '../../../shared/constants';
 import {
@@ -90,6 +97,9 @@ const WORKFLOW_TEMPLATES: Array<{
 export const WorkflowWorkspace: React.FC = () => {
   const {
     activeProjectId,
+    selectedWorkflowRunId,
+    setSelectedWorkflowRunId,
+    openAssistantPane,
     getTasks,
     retrieveProjectContext,
     getWorkflowRuns,
@@ -123,6 +133,38 @@ export const WorkflowWorkspace: React.FC = () => {
   const [tasks, setTasks] = useState<Array<{ id: string; title: string }>>([]);
   const [loading, setLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [busyStepId, setBusyStepId] = useState<string | null>(null);
+
+  // Per-step execution integrity records loaded from ExecutionDispatchService
+  const [stepIntegrityMap, setStepIntegrityMap] = useState<Record<string, {
+    records: StepExecutionRecord[];
+    evidence: ExecutionEvidenceRecord[];
+    retryAuthorizations: StepRetryAuthorization[];
+    artifacts: ExecutionArtifact[];
+  }>>({});
+
+  // Uncertain Retry Authorization Modal
+  const [retryAuthModal, setRetryAuthModal] = useState<{
+    step: WorkflowStep;
+    priorRecord: StepExecutionRecord;
+  } | null>(null);
+  const [retryAckChecked, setRetryAckChecked] = useState(false);
+  const [retryRationale, setRetryRationale] = useState('');
+
+  // Ollama Local Provider State
+  const [ollamaEndpoint, setOllamaEndpoint] = useState('http://localhost:11434');
+  const [ollamaTimeoutSec, setOllamaTimeoutSec] = useState(60);
+  const [ollamaHealth, setOllamaHealth] = useState<ProviderHealthDto | null>(null);
+  const [ollamaModels, setOllamaModels] = useState<ProviderModelInfoDto[]>([]);
+  const [ollamaChecking, setOllamaChecking] = useState(false);
+  const [ollamaConfigOpen, setOllamaConfigOpen] = useState(false);
+  const [ollamaModelByStep, setOllamaModelByStep] = useState<Record<string, string>>({});
+  const [ollamaError, setOllamaError] = useState<string | null>(null);
+
+  // Step Context Preview Drawer
+  const [contextPreviewModal, setContextPreviewModal] = useState<StepContextPreviewDto | null>(null);
 
   // Builder State
   const [selectedTemplate, setSelectedTemplate] = useState<WorkflowTemplateType>('draft_and_critique');
@@ -191,22 +233,262 @@ export const WorkflowWorkspace: React.FC = () => {
     loadData();
   }, [loadData]);
 
-  // Load selected run details
-  useEffect(() => {
-    if (!selectedRunId) {
+  // Load selected run details & execution integrity records
+  const refreshSelectedRun = useCallback(async (runId: string | null) => {
+    if (!runId) {
       setSelectedRunDetails(null);
+      setStepIntegrityMap({});
       return;
     }
-    getWorkflowRunDetails(selectedRunId).then(details => {
-      setSelectedRunDetails(details);
-    });
-  }, [selectedRunId, getWorkflowRunDetails]);
+    const details = await getWorkflowRunDetails(runId);
+    setSelectedRunDetails(details);
 
-  // Handle Copy Prompt
-  const handleCopy = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
+    if (details && window.mindmeshApi?.executionGetStepRecords) {
+      const entries = await Promise.all(
+        details.steps.map(async (step): Promise<[string, {
+          records: StepExecutionRecord[];
+          evidence: ExecutionEvidenceRecord[];
+          retryAuthorizations: StepRetryAuthorization[];
+          artifacts: ExecutionArtifact[];
+        }]> => {
+          try {
+            const data = await window.mindmeshApi.executionGetStepRecords(details.run.id, step.id);
+            return [step.id, data];
+          } catch {
+            return [step.id, { records: [], evidence: [], retryAuthorizations: [], artifacts: [] }];
+          }
+        })
+      );
+      const nextMap: typeof stepIntegrityMap = {};
+      for (const [sid, data] of entries) nextMap[sid] = data;
+      setStepIntegrityMap(nextMap);
+    }
+  }, [getWorkflowRunDetails]);
+
+  useEffect(() => {
+    refreshSelectedRun(selectedRunId);
+  }, [selectedRunId, refreshSelectedRun]);
+
+  // Honor external workflow navigation (e.g., from PromptPlanner compile)
+  useEffect(() => {
+    if (selectedWorkflowRunId) {
+      setSelectedRunId(selectedWorkflowRunId);
+      setActiveSubTab('runs');
+      loadData();
+      refreshSelectedRun(selectedWorkflowRunId);
+      setSelectedWorkflowRunId(null);
+    }
+  }, [selectedWorkflowRunId, setSelectedWorkflowRunId, loadData, refreshSelectedRun]);
+
+  // Auto-dismiss transient success messages
+  useEffect(() => {
+    if (statusMessage) {
+      const t = setTimeout(() => setStatusMessage(null), 6000);
+      return () => clearTimeout(t);
+    }
+  }, [statusMessage]);
+
+  // Check Ollama local server health & installed models
+  const refreshOllamaStatus = useCallback(async (overrideEndpoint?: string) => {
+    if (!window.mindmeshApi?.providerCheckOllamaHealth) return;
+    setOllamaChecking(true);
+    setOllamaError(null);
+    try {
+      const cfg = await window.mindmeshApi.providerGetOllamaConfig().catch(() => null);
+      const endpointToCheck = overrideEndpoint ?? cfg?.baseUrl ?? ollamaEndpoint;
+      if (cfg && !overrideEndpoint) {
+        setOllamaEndpoint(cfg.baseUrl);
+        setOllamaTimeoutSec(Math.max(5, Math.round(cfg.defaultTimeoutMs / 1000)));
+      }
+      const health = await window.mindmeshApi.providerCheckOllamaHealth(endpointToCheck);
+      setOllamaHealth(health);
+      if (health.available) {
+        const models = await window.mindmeshApi.providerListOllamaModels(endpointToCheck);
+        setOllamaModels(models);
+      } else {
+        setOllamaModels([]);
+        setOllamaError(health.error || `Ollama is unreachable at ${endpointToCheck}.`);
+      }
+    } catch (err: unknown) {
+      setOllamaModels([]);
+      setOllamaError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOllamaChecking(false);
+    }
+  }, [ollamaEndpoint]);
+
+  useEffect(() => {
+    refreshOllamaStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSaveOllamaConfig = async () => {
+    if (!window.mindmeshApi?.providerSetOllamaConfig) return;
+    setOllamaError(null);
+    try {
+      const updated = await window.mindmeshApi.providerSetOllamaConfig({
+        baseUrl: ollamaEndpoint.trim(),
+        defaultTimeoutMs: Math.max(5, Number(ollamaTimeoutSec) || 60) * 1000
+      });
+      setOllamaEndpoint(updated.baseUrl);
+      setOllamaTimeoutSec(Math.round(updated.defaultTimeoutMs / 1000));
+      setOllamaConfigOpen(false);
+      await refreshOllamaStatus(updated.baseUrl);
+      setStatusMessage(`Updated Ollama endpoint to ${updated.baseUrl}.`);
+    } catch (err: unknown) {
+      setOllamaError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExecuteOllamaStep = async (step: WorkflowStep) => {
+    if (!window.mindmeshApi?.executionExecuteOllamaStep) return;
+    const selectedModel = ollamaModelByStep[step.id] || step.modelId || ollamaModels[0]?.name || '';
+    if (!selectedModel) {
+      setStatusError('No installed Ollama model selected. Refresh Ollama status or install a model first.');
+      return;
+    }
+    setBusyStepId(step.id);
+    setStatusError(null);
+    try {
+      const res = await window.mindmeshApi.executionExecuteOllamaStep(step.id, {
+        modelId: selectedModel,
+        timeoutMs: Math.max(5, Number(ollamaTimeoutSec) || 60) * 1000,
+        autoComplete: !step.reviewerRequired,
+        operator: 'local_desktop_user'
+      });
+      if (!res.validationPassed) {
+        setStatusError(`Ollama response received from "${selectedModel}", but objective validation failed.`);
+      } else if (res.awaitingReview) {
+        setSelectedResponseId(res.response.id);
+        setStatusMessage(`Ollama (${selectedModel}) executed in ${res.durationMs} ms (provenance: application_executed). Awaiting human review approval.`);
+      } else {
+        setStatusMessage(`Ollama (${selectedModel}) executed in ${res.durationMs} ms, validated, and completed via authoritative scheduler.`);
+      }
+      await loadData();
+      await refreshSelectedRun(res.run.id);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+      await loadData();
+      if (selectedRunId) await refreshSelectedRun(selectedRunId);
+    } finally {
+      setBusyStepId(null);
+    }
+  };
+
+  const handleInspectStepContext = async (stepId: string) => {
+    if (!window.mindmeshApi?.executionGetStepContextPreview) return;
+    setStatusError(null);
+    try {
+      const preview = await window.mindmeshApi.executionGetStepContextPreview(stepId);
+      setContextPreviewModal(preview);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Handle Copy Prompt (+ legal transition handoff_presented -> clipboard_copied)
+  const handleCopy = async (id: string, text: string, activeExec?: StepExecutionRecord) => {
+    await navigator.clipboard.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
+
+    if (activeExec && activeExec.executionState === 'handoff_presented' && window.mindmeshApi?.executionTransitionState) {
+      try {
+        await window.mindmeshApi.executionTransitionState(activeExec.id, 'clipboard_copied');
+        await refreshSelectedRun(selectedRunId);
+      } catch (err: unknown) {
+        setStatusError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  // Prepare Context Snapshot & Start Manual Handoff Dispatch for a Step
+  const handlePrepareStepDispatch = async (step: WorkflowStep, retryAuthorizationId?: string) => {
+    if (!window.mindmeshApi?.executionPrepareStepDispatch) return;
+    setBusyStepId(step.id);
+    setStatusError(null);
+    try {
+      const res = await window.mindmeshApi.executionPrepareStepDispatch(step.id, {
+        operator: 'local_desktop_user',
+        retryAuthorizationId: retryAuthorizationId || null
+      });
+      setStatusMessage(
+        `Prepared handoff for "${step.title || step.name}" (attempt #${res.executionRecord.attemptNumber}, snapshot ${res.contextSnapshotId}). Copy prompt into ${res.executionRecord.provider} and import the response.`
+      );
+      await loadData();
+      await refreshSelectedRun(res.run.id);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyStepId(null);
+    }
+  };
+
+  // Transition Active Execution Record State
+  const handleTransitionExecution = async (
+    execRecord: StepExecutionRecord,
+    targetState: 'clipboard_copied' | 'user_submitted' | 'submission_outcome_uncertain' | 'failed' | 'cancelled',
+    options?: { reason?: string; isOutcomeUncertain?: boolean }
+  ) => {
+    if (!window.mindmeshApi?.executionTransitionState) return;
+    setStatusError(null);
+    try {
+      await window.mindmeshApi.executionTransitionState(execRecord.id, targetState, options);
+      setStatusMessage(`Execution attempt #${execRecord.attemptNumber} transitioned to "${targetState}".`);
+      await refreshSelectedRun(selectedRunId);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Authoritative Complete Step (used after manual review approval)
+  const handleCompleteStep = async (step: WorkflowStep) => {
+    if (!window.mindmeshApi?.executionCompleteStep) return;
+    setBusyStepId(step.id);
+    setStatusError(null);
+    try {
+      const res = await window.mindmeshApi.executionCompleteStep(step.id);
+      setStatusMessage(
+        `Step "${step.title || step.name}" completed. Workflow status: ${res.workflowStatus}.`
+      );
+      await loadData();
+      await refreshSelectedRun(selectedRunId);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyStepId(null);
+    }
+  };
+
+  // Authorize Uncertain Retry
+  const handleAuthorizeUncertainRetry = async () => {
+    if (!retryAuthModal || !window.mindmeshApi?.executionCreateRetryAuthorization) return;
+    if (!retryAckChecked || !retryRationale.trim()) {
+      setStatusError('You must acknowledge uncertainty and enter a risk-acceptance rationale.');
+      return;
+    }
+    setStatusError(null);
+    try {
+      const { step, priorRecord } = retryAuthModal;
+      const auth = await window.mindmeshApi.executionCreateRetryAuthorization({
+        projectId: priorRecord.projectId,
+        workflowRunId: priorRecord.workflowRunId,
+        workflowStepId: step.id,
+        priorExecutionRecordId: priorRecord.id,
+        authorizedBy: 'local_desktop_user',
+        acknowledgeUncertainty: true,
+        riskAcceptanceRationale: retryRationale.trim()
+      });
+      setRetryAuthModal(null);
+      setRetryAckChecked(false);
+      setRetryRationale('');
+      if (step.status === 'failed' || step.status === 'cancelled') {
+        await retryWorkflowStep(step.id);
+      }
+      await handlePrepareStepDispatch(step, auth.id);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   // Launch Workflow from Builder
@@ -248,40 +530,89 @@ export const WorkflowWorkspace: React.FC = () => {
     }
   };
 
-  // Submit Manual Response Import
+  // Submit Manual Response Import (routes through ExecutionDispatchService + authoritative scheduler)
   const handleSaveImportedResponse = async () => {
-    if (!importContent.trim()) return;
-    await captureAssistantResponse({
-      workflowStepId: importStepId || undefined,
-      taskId: selectedRunDetails?.run.taskId || undefined,
-      workflowRunId: selectedRunDetails?.run.id || undefined,
-      provider: importProvider,
-      captureMethod: 'user_import',
-      rawContent: importContent.trim()
-    });
+    if (!importContent.trim() || !activeProjectId) return;
+    setStatusError(null);
+    try {
+      const targetStep = selectedRunDetails?.steps.find(s => s.id === importStepId);
+      if (selectedRunDetails && importStepId && window.mindmeshApi?.executionImportStepResponse) {
+        const res = await window.mindmeshApi.executionImportStepResponse({
+          projectId: activeProjectId,
+          taskId: selectedRunDetails.run.taskId || undefined,
+          workflowRunId: selectedRunDetails.run.id,
+          workflowStepId: importStepId,
+          provider: importProvider,
+          captureMethod: 'user_import',
+          rawContent: importContent.trim(),
+          autoComplete: !targetStep?.reviewerRequired
+        });
 
-    setImportModalOpen(false);
-    setImportContent('');
-    await loadData();
-    if (selectedRunId) {
-      const details = await getWorkflowRunDetails(selectedRunId);
-      setSelectedRunDetails(details);
+        setImportModalOpen(false);
+        setImportContent('');
+
+        if (res.validationPassed === false) {
+          setStatusError('Imported response failed objective validation. Inspect the step error and retry or re-import.');
+        } else if (res.awaitingReview) {
+          setSelectedResponseId(res.response.id);
+          setStatusMessage(
+            `Response imported with provenance "user_reported". Step requires human review approval before completion — open "Review & Critique" to approve.`
+          );
+        } else {
+          setStatusMessage(
+            `Response imported, validated (provenance: user_reported), and step completed via authoritative scheduler. Workflow status: ${res.run.status}.`
+          );
+        }
+
+        await loadData();
+        await refreshSelectedRun(selectedRunDetails.run.id);
+        return;
+      }
+
+      // Fallback for standalone capture without workflow step
+      await captureAssistantResponse({
+        workflowStepId: importStepId || undefined,
+        taskId: selectedRunDetails?.run.taskId || undefined,
+        workflowRunId: selectedRunDetails?.run.id || undefined,
+        provider: importProvider,
+        captureMethod: 'user_import',
+        rawContent: importContent.trim()
+      });
+
+      setImportModalOpen(false);
+      setImportContent('');
+      await loadData();
+      if (selectedRunId) {
+        await refreshSelectedRun(selectedRunId);
+      }
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  // Submit Review Critique
+  // Submit Review Critique (links response's workflowRunId & workflowStepId!)
   const handleSubmitCritique = async () => {
     if (!selectedResponseId || !critiqueText.trim()) return;
-    await createReview({
-      responseId: selectedResponseId,
-      reviewerProvider: critiqueReviewer,
-      rawCritique: critiqueText.trim()
-    });
-    setCritiqueModalOpen(false);
-    setCritiqueText('');
-    const updated = await getReviews(selectedResponseId);
-    setActiveReviews(updated);
-    await loadData();
+    setStatusError(null);
+    try {
+      const targetResp = allResponses.find(r => r.id === selectedResponseId);
+      await createReview({
+        workflowRunId: targetResp?.workflowRunId || undefined,
+        workflowStepId: targetResp?.workflowStepId || undefined,
+        responseId: selectedResponseId,
+        reviewerProvider: critiqueReviewer,
+        rawCritique: critiqueText.trim()
+      });
+      setCritiqueModalOpen(false);
+      setCritiqueText('');
+      const updated = await getReviews(selectedResponseId);
+      setActiveReviews(updated);
+      setStatusMessage('Critique saved. Record a human approval/rejection decision below.');
+      await loadData();
+      if (selectedRunId) await refreshSelectedRun(selectedRunId);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   // Open Controlled Memory Commit Modal
@@ -431,11 +762,207 @@ export const WorkflowWorkspace: React.FC = () => {
         </div>
       </div>
 
+      {/* Ollama Local Execution Provider Status Bar */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          background: 'rgba(15, 23, 42, 0.7)',
+          border: ollamaHealth?.available ? '1px solid rgba(16, 185, 129, 0.35)' : '1px solid var(--border-subtle)',
+          borderRadius: '10px',
+          padding: '10px 16px',
+          flexWrap: 'wrap',
+          gap: '10px',
+          fontSize: '12px'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <span
+            style={{
+              width: '8px',
+              height: '8px',
+              borderRadius: '50%',
+              background: ollamaChecking ? '#f59e0b' : ollamaHealth?.available ? '#10b981' : '#ef4444'
+            }}
+          />
+          <strong style={{ color: '#f8fafc' }}>Local Provider (Ollama):</strong>
+          <span style={{ color: ollamaHealth?.available ? '#6ee7b7' : '#fca5a5' }}>
+            {ollamaChecking
+              ? 'Checking...'
+              : ollamaHealth?.available
+              ? `Connected (${ollamaModels.length} model${ollamaModels.length === 1 ? '' : 's'} installed${ollamaHealth.version ? `, v${ollamaHealth.version}` : ''})`
+              : 'Unavailable'}
+          </span>
+          <code style={{ color: '#94a3b8', fontSize: '11px' }}>{ollamaEndpoint}</code>
+          <span style={{ color: '#64748b', fontSize: '11px' }}>
+            • Cloud web assistants use manual handoff
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            onClick={() => setOllamaConfigOpen(prev => !prev)}
+            style={{
+              background: 'rgba(255, 255, 255, 0.05)',
+              border: '1px solid var(--border-subtle)',
+              color: '#cbd5e1',
+              borderRadius: '6px',
+              padding: '4px 10px',
+              fontSize: '11px',
+              cursor: 'pointer'
+            }}
+          >
+            Configure
+          </button>
+          <button
+            onClick={() => refreshOllamaStatus()}
+            disabled={ollamaChecking}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              background: 'rgba(56, 189, 248, 0.15)',
+              border: '1px solid rgba(56, 189, 248, 0.4)',
+              color: '#38bdf8',
+              borderRadius: '6px',
+              padding: '4px 10px',
+              fontSize: '11px',
+              cursor: ollamaChecking ? 'not-allowed' : 'pointer'
+            }}
+          >
+            <RefreshCw size={12} className={ollamaChecking ? 'animate-spin' : ''} />
+            <span>{ollamaHealth?.available ? 'Refresh Models' : 'Retry Connection'}</span>
+          </button>
+        </div>
+
+        {ollamaError && !ollamaChecking && (
+          <div style={{ width: '100%', fontSize: '11px', color: '#fca5a5' }}>
+            {ollamaError}
+          </div>
+        )}
+
+        {ollamaConfigOpen && (
+          <div style={{ width: '100%', display: 'flex', alignItems: 'center', gap: '10px', paddingTop: '8px', borderTop: '1px solid var(--border-subtle)', flexWrap: 'wrap' }}>
+            <label style={{ fontSize: '11px', color: '#94a3b8' }}>Endpoint:</label>
+            <input
+              type="text"
+              value={ollamaEndpoint}
+              onChange={e => setOllamaEndpoint(e.target.value)}
+              style={{
+                flex: 1,
+                minWidth: '220px',
+                background: '#090d16',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '6px',
+                padding: '5px 8px',
+                color: '#f8fafc',
+                fontSize: '12px'
+              }}
+            />
+            <label style={{ fontSize: '11px', color: '#94a3b8' }}>Timeout (s):</label>
+            <input
+              type="number"
+              min={5}
+              max={600}
+              value={ollamaTimeoutSec}
+              onChange={e => setOllamaTimeoutSec(Math.max(5, Number(e.target.value) || 60))}
+              style={{
+                width: '70px',
+                background: '#090d16',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '6px',
+                padding: '5px 8px',
+                color: '#f8fafc',
+                fontSize: '12px'
+              }}
+            />
+            <button
+              onClick={handleSaveOllamaConfig}
+              style={{
+                background: '#0284c7',
+                border: 'none',
+                color: '#fff',
+                borderRadius: '6px',
+                padding: '5px 12px',
+                fontSize: '11px',
+                fontWeight: 600,
+                cursor: 'pointer'
+              }}
+            >
+              Save &amp; Check
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Status Error & Success Banners */}
+      {statusError && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '10px 16px',
+            background: 'rgba(239, 68, 68, 0.15)',
+            border: '1px solid #ef4444',
+            borderRadius: '10px',
+            color: '#fca5a5',
+            fontSize: '13px'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertTriangle size={16} />
+            <span>{statusError}</span>
+          </div>
+          <button
+            onClick={() => setStatusError(null)}
+            style={{ background: 'transparent', border: 'none', color: '#fca5a5', cursor: 'pointer' }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {statusMessage && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '10px 16px',
+            background: 'rgba(16, 185, 129, 0.15)',
+            border: '1px solid #10b981',
+            borderRadius: '10px',
+            color: '#6ee7b7',
+            fontSize: '13px'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <CheckCircle2 size={16} />
+            <span>{statusMessage}</span>
+          </div>
+          <button
+            onClick={() => setStatusMessage(null)}
+            style={{ background: 'transparent', border: 'none', color: '#6ee7b7', cursor: 'pointer' }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* ============================================================== */}
-      {/* SUB-VIEW 0: PROMPT-DRIVEN PLANNING & TASK DECOMPOSITION (STAGE D) */}
+      {/* SUB-VIEW 0: PROMPT-DRIVEN PLANNING & TASK DECOMPOSITION        */}
       {/* ============================================================== */}
       {activeSubTab === 'planner' && (
-        <PromptPlanner />
+        <PromptPlanner
+          onCompiledWorkflow={async (workflowRunId) => {
+            await loadData();
+            setSelectedRunId(workflowRunId);
+            await refreshSelectedRun(workflowRunId);
+            setActiveSubTab('runs');
+          }}
+        />
       )}
 
       {/* ============================================================== */}
@@ -575,8 +1102,14 @@ export const WorkflowWorkspace: React.FC = () => {
                     {selectedRunDetails.run.status === 'ready' && (
                       <button
                         onClick={async () => {
-                          await startWorkflowRun(selectedRunDetails.run.id);
-                          await loadData();
+                          setStatusError(null);
+                          try {
+                            await startWorkflowRun(selectedRunDetails.run.id);
+                            await loadData();
+                            await refreshSelectedRun(selectedRunDetails.run.id);
+                          } catch (err: unknown) {
+                            setStatusError(err instanceof Error ? err.message : String(err));
+                          }
                         }}
                         style={{
                           display: 'flex',
@@ -599,8 +1132,14 @@ export const WorkflowWorkspace: React.FC = () => {
                     {selectedRunDetails.run.status === 'paused' && (
                       <button
                         onClick={async () => {
-                          await resumeWorkflowRun(selectedRunDetails.run.id);
-                          await loadData();
+                          setStatusError(null);
+                          try {
+                            await resumeWorkflowRun(selectedRunDetails.run.id);
+                            await loadData();
+                            await refreshSelectedRun(selectedRunDetails.run.id);
+                          } catch (err: unknown) {
+                            setStatusError(err instanceof Error ? err.message : String(err));
+                          }
                         }}
                         style={{
                           display: 'flex',
@@ -625,6 +1164,7 @@ export const WorkflowWorkspace: React.FC = () => {
                         onClick={async () => {
                           await pauseWorkflowRun(selectedRunDetails.run.id, 'User paused run');
                           await loadData();
+                          await refreshSelectedRun(selectedRunDetails.run.id);
                         }}
                         style={{
                           display: 'flex',
@@ -649,6 +1189,7 @@ export const WorkflowWorkspace: React.FC = () => {
                         onClick={async () => {
                           await cancelWorkflowRun(selectedRunDetails.run.id);
                           await loadData();
+                          await refreshSelectedRun(selectedRunDetails.run.id);
                         }}
                         style={{
                           display: 'flex',
@@ -678,10 +1219,27 @@ export const WorkflowWorkspace: React.FC = () => {
 
                   {selectedRunDetails.steps.map((step, idx) => {
                     const stepResp = selectedRunDetails.responses.find(r => r.workflowStepId === step.id);
+                    const integrity = stepIntegrityMap[step.id];
+                    const execRecords = integrity?.records || [];
+                    const latestExec = execRecords.length > 0 ? execRecords[execRecords.length - 1] : undefined;
+                    const activeExec = execRecords.find(r => !['completed', 'failed', 'cancelled'].includes(r.executionState));
+                    const evidenceList = integrity?.evidence || [];
+                    const latestEvidence = evidenceList.length > 0 ? evidenceList[evidenceList.length - 1] : undefined;
+                    const assignedProvider = (step.provider || step.assignedAssistantId || 'chatgpt') as ProviderId;
                     const isStepActive = step.status === 'in_progress' || step.status === 'awaiting_input' || step.status === 'claimed';
+                    const isUncertain = Boolean(latestExec?.isOutcomeUncertain);
+                    const isAwaitingReview = Boolean(
+                      step.reviewerRequired &&
+                      step.status !== 'completed' &&
+                      activeExec?.executionState === 'response_imported'
+                    );
                     const stepStatusColor =
                       step.status === 'completed'
                         ? '#10b981'
+                        : isUncertain
+                        ? '#f59e0b'
+                        : isAwaitingReview
+                        ? '#c084fc'
                         : step.status === 'claimed'
                         ? '#a855f7'
                         : isStepActive
@@ -689,6 +1247,13 @@ export const WorkflowWorkspace: React.FC = () => {
                         : step.status === 'failed'
                         ? '#ef4444'
                         : '#64748b';
+                    const statusLabel = isUncertain
+                      ? 'uncertain'
+                      : isAwaitingReview
+                      ? 'awaiting review'
+                      : step.status === 'awaiting_input'
+                      ? 'awaiting response'
+                      : step.status;
 
                     return (
                       <div
@@ -703,7 +1268,7 @@ export const WorkflowWorkspace: React.FC = () => {
                           gap: '12px'
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                             <div
                               style={{
@@ -723,15 +1288,37 @@ export const WorkflowWorkspace: React.FC = () => {
                             </div>
                             <div>
                               <span style={{ fontSize: '14px', fontWeight: 600, color: '#f8fafc' }}>
-                                {step.name}
+                                {step.title || step.name}
                               </span>
-                              <span style={{ fontSize: '12px', color: '#94a3b8', marginLeft: '10px' }}>
-                                Assigned: <b>{step.assignedAssistantId || 'User'}</b>
-                              </span>
+                              <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                <span>Provider: <b>{assignedProvider}</b></span>
+                                <span
+                                  style={{
+                                    padding: '1px 6px',
+                                    borderRadius: '4px',
+                                    fontSize: '10px',
+                                    fontWeight: 600,
+                                    background: assignedProvider === 'ollama' ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.12)',
+                                    color: assignedProvider === 'ollama' ? '#6ee7b7' : '#fbbf24'
+                                  }}
+                                >
+                                  {assignedProvider === 'ollama' ? 'Direct Local HTTP' : 'Manual Handoff'}
+                                </span>
+                                {step.modelId && <span>Model: <code>{step.modelId}</code></span>}
+                                {step.agentRole && <span>Role: <b>{step.agentRole}</b></span>}
+                                {step.reviewerRequired && (
+                                  <span style={{ color: '#c084fc', fontWeight: 600 }}>• Review Required</span>
+                                )}
+                                {latestExec && (
+                                  <span>
+                                    • Attempt #{latestExec.attemptNumber} (<code>{latestExec.executionState}</code>, key <code>{latestExec.idempotencyKey.slice(0, 8)}</code>)
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </div>
 
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <span
                               style={{
                                 fontSize: '11px',
@@ -743,14 +1330,135 @@ export const WorkflowWorkspace: React.FC = () => {
                                 color: stepStatusColor
                               }}
                             >
-                              {step.status}
+                              {statusLabel}
                             </span>
 
-                            {step.status === 'failed' && (
+                            <button
+                              onClick={() => handleInspectStepContext(step.id)}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                background: 'rgba(255, 255, 255, 0.05)',
+                                border: '1px solid var(--border-subtle)',
+                                color: '#cbd5e1',
+                                borderRadius: '4px',
+                                padding: '4px 8px',
+                                fontSize: '11px',
+                                cursor: 'pointer'
+                              }}
+                              title="Inspect project facts, decisions, and upstream outputs included in this step"
+                            >
+                              <Eye size={12} /> Context
+                            </button>
+
+                            {assignedProvider === 'ollama' &&
+                              !['completed', 'skipped', 'cancelled', 'failed'].includes(step.status) &&
+                              !['completed', 'failed', 'cancelled'].includes(selectedRunDetails.run.status) && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <select
+                                    value={ollamaModelByStep[step.id] || step.modelId || ollamaModels[0]?.name || ''}
+                                    onChange={e => setOllamaModelByStep(prev => ({ ...prev, [step.id]: e.target.value }))}
+                                    disabled={!ollamaHealth?.available || ollamaModels.length === 0 || busyStepId === step.id}
+                                    style={{
+                                      background: '#090d16',
+                                      border: '1px solid var(--border-subtle)',
+                                      color: '#f8fafc',
+                                      borderRadius: '4px',
+                                      padding: '3px 6px',
+                                      fontSize: '11px'
+                                    }}
+                                  >
+                                    {ollamaModels.length === 0 ? (
+                                      <option value={step.modelId || ''}>{step.modelId || 'No models found'}</option>
+                                    ) : (
+                                      ollamaModels.map(m => (
+                                        <option key={m.name} value={m.name}>{m.name}</option>
+                                      ))
+                                    )}
+                                  </select>
+                                  <button
+                                    onClick={() => handleExecuteOllamaStep(step)}
+                                    disabled={busyStepId === step.id || !ollamaHealth?.available || ollamaModels.length === 0}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      background: !ollamaHealth?.available || ollamaModels.length === 0 ? 'rgba(16, 185, 129, 0.25)' : '#10b981',
+                                      border: 'none',
+                                      color: '#fff',
+                                      borderRadius: '4px',
+                                      padding: '4px 10px',
+                                      fontSize: '11px',
+                                      fontWeight: 600,
+                                      cursor: busyStepId === step.id || !ollamaHealth?.available || ollamaModels.length === 0 ? 'not-allowed' : 'pointer'
+                                    }}
+                                    title={!ollamaHealth?.available ? 'Ollama server is unavailable' : ollamaModels.length === 0 ? 'No Ollama models installed' : 'Execute step via local Ollama API'}
+                                  >
+                                    <Play size={12} /> {busyStepId === step.id ? 'Running...' : 'Run with Ollama'}
+                                  </button>
+                                </div>
+                              )}
+
+                            {(step.status === 'ready' || (step.status === 'claimed' && !activeExec) || (isStepActive && !activeExec && !step.promptPrepared)) &&
+                              !['completed', 'failed', 'cancelled'].includes(selectedRunDetails.run.status) && (
+                                <button
+                                  onClick={() => handlePrepareStepDispatch(step)}
+                                  disabled={busyStepId === step.id}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: '#0284c7',
+                                    border: 'none',
+                                    color: '#fff',
+                                    borderRadius: '4px',
+                                    padding: '4px 10px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  <Play size={12} /> {busyStepId === step.id ? 'Preparing...' : 'Prepare Context & Start'}
+                                </button>
+                              )}
+
+                            {step.status === 'failed' && isUncertain && latestExec && (
+                              <button
+                                onClick={() => {
+                                  setRetryAuthModal({ step, priorRecord: latestExec });
+                                  setRetryAckChecked(false);
+                                  setRetryRationale('');
+                                }}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: '#f59e0b',
+                                  border: 'none',
+                                  color: '#000',
+                                  borderRadius: '4px',
+                                  padding: '4px 8px',
+                                  fontSize: '11px',
+                                  fontWeight: 600,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                <AlertTriangle size={12} /> Authorize Uncertain Retry
+                              </button>
+                            )}
+
+                            {step.status === 'failed' && !isUncertain && (
                               <button
                                 onClick={async () => {
-                                  await retryWorkflowStep(step.id);
-                                  await loadData();
+                                  setStatusError(null);
+                                  try {
+                                    await retryWorkflowStep(step.id);
+                                    await loadData();
+                                    await refreshSelectedRun(selectedRunDetails.run.id);
+                                  } catch (err: unknown) {
+                                    setStatusError(err instanceof Error ? err.message : String(err));
+                                  }
                                 }}
                                 style={{
                                   display: 'flex',
@@ -772,6 +1480,12 @@ export const WorkflowWorkspace: React.FC = () => {
                           </div>
                         </div>
 
+                        {step.errorMessage && (
+                          <div style={{ fontSize: '12px', color: '#fca5a5', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: '6px', padding: '8px 12px' }}>
+                            {step.errorMessage}
+                          </div>
+                        )}
+
                         {/* Step Instructions & Prompt Snapshot */}
                         {step.promptPrepared && (
                           <div
@@ -782,29 +1496,49 @@ export const WorkflowWorkspace: React.FC = () => {
                               padding: '12px'
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
                               <span style={{ fontSize: '12px', fontWeight: 600, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                <FileText size={13} /> Prepared Prompt for {step.assignedAssistantId}
+                                <FileText size={13} /> Prepared Prompt for {assignedProvider}
                               </span>
-                              <button
-                                onClick={() => handleCopy(step.id, step.promptPrepared)}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  background: 'rgba(56, 189, 248, 0.15)',
-                                  border: '1px solid #38bdf8',
-                                  color: '#38bdf8',
-                                  borderRadius: '4px',
-                                  padding: '4px 8px',
-                                  fontSize: '11px',
-                                  fontWeight: 600,
-                                  cursor: 'pointer'
-                                }}
-                              >
-                                {copiedId === step.id ? <Check size={12} /> : <Copy size={12} />}
-                                {copiedId === step.id ? 'Copied!' : 'Copy Prompt'}
-                              </button>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                <button
+                                  onClick={() => openAssistantPane(assignedProvider)}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: 'rgba(168, 85, 247, 0.15)',
+                                    border: '1px solid #a855f7',
+                                    color: '#d8b4fe',
+                                    borderRadius: '4px',
+                                    padding: '4px 8px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  Open {assignedProvider} Pane
+                                </button>
+                                <button
+                                  onClick={() => handleCopy(step.id, step.promptPrepared, activeExec)}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: 'rgba(56, 189, 248, 0.15)',
+                                    border: '1px solid #38bdf8',
+                                    color: '#38bdf8',
+                                    borderRadius: '4px',
+                                    padding: '4px 8px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  {copiedId === step.id ? <Check size={12} /> : <Copy size={12} />}
+                                  {copiedId === step.id ? 'Copied!' : 'Copy Prompt'}
+                                </button>
+                              </div>
                             </div>
                             <pre
                               style={{
@@ -822,7 +1556,7 @@ export const WorkflowWorkspace: React.FC = () => {
                           </div>
                         )}
 
-                        {/* Response Capture or Import Button */}
+                        {/* Manual Handoff Controls */}
                         {isStepActive && (
                           <div
                             style={{
@@ -832,35 +1566,123 @@ export const WorkflowWorkspace: React.FC = () => {
                               background: 'rgba(2, 132, 199, 0.08)',
                               border: '1px dashed #0284c7',
                               borderRadius: '8px',
-                              padding: '10px 14px'
+                              padding: '10px 14px',
+                              flexWrap: 'wrap',
+                              gap: '8px'
                             }}
                           >
                             <span style={{ fontSize: '12px', color: '#cbd5e1' }}>
-                              💡 <b>Handoff Instruction</b>: Copy the prompt above into your active <b>{step.assignedAssistantId}</b> pane, then import its response.
+                              Manual Handoff: Copy prompt into <b>{assignedProvider}</b>, submit it, then import the response below (recorded honestly as <code>user_reported</code>).
                             </span>
 
-                            <button
-                              onClick={() => {
-                                setImportStepId(step.id);
-                                setImportProvider((step.assignedAssistantId as ProviderId) || 'chatgpt');
-                                setImportModalOpen(true);
-                              }}
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '6px',
-                                background: '#0284c7',
-                                border: 'none',
-                                color: '#fff',
-                                borderRadius: '6px',
-                                padding: '6px 12px',
-                                fontSize: '12px',
-                                fontWeight: 600,
-                                cursor: 'pointer'
-                              }}
-                            >
-                              <Sparkles size={14} /> Import Assistant Response
-                            </button>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              {activeExec?.executionState === 'clipboard_copied' && (
+                                <button
+                                  onClick={() => handleTransitionExecution(activeExec, 'user_submitted')}
+                                  style={{
+                                    background: 'rgba(16, 185, 129, 0.15)',
+                                    border: '1px solid #10b981',
+                                    color: '#6ee7b7',
+                                    borderRadius: '6px',
+                                    padding: '6px 10px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  Mark Submitted
+                                </button>
+                              )}
+
+                              {activeExec?.executionState === 'user_submitted' && (
+                                <button
+                                  onClick={() => handleTransitionExecution(activeExec, 'submission_outcome_uncertain', { reason: 'Marked uncertain by operator during manual handoff' })}
+                                  style={{
+                                    background: 'rgba(245, 158, 11, 0.15)',
+                                    border: '1px solid #f59e0b',
+                                    color: '#fbbf24',
+                                    borderRadius: '6px',
+                                    padding: '6px 10px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  Mark Uncertain
+                                </button>
+                              )}
+
+                              {!activeExec && !step.promptPrepared && (
+                                <button
+                                  onClick={() => handlePrepareStepDispatch(step)}
+                                  style={{
+                                    background: '#0284c7',
+                                    border: 'none',
+                                    color: '#fff',
+                                    borderRadius: '6px',
+                                    padding: '6px 12px',
+                                    fontSize: '12px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  Prepare Context &amp; Prompt
+                                </button>
+                              )}
+
+                              {activeExec?.executionState === 'response_imported' && latestEvidence?.validationPassed && (
+                                <button
+                                  onClick={() => handleCompleteStep(step)}
+                                  disabled={busyStepId === step.id}
+                                  style={{
+                                    background: '#10b981',
+                                    border: 'none',
+                                    color: '#fff',
+                                    borderRadius: '6px',
+                                    padding: '6px 12px',
+                                    fontSize: '12px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  {busyStepId === step.id ? 'Completing...' : 'Complete Step'}
+                                </button>
+                              )}
+
+                              <button
+                                onClick={() => {
+                                  setImportStepId(step.id);
+                                  setImportProvider(assignedProvider);
+                                  setImportModalOpen(true);
+                                }}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  background: '#0284c7',
+                                  border: 'none',
+                                  color: '#fff',
+                                  borderRadius: '6px',
+                                  padding: '6px 12px',
+                                  fontSize: '12px',
+                                  fontWeight: 600,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                <Sparkles size={14} /> Import Assistant Response
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Evidence Summary */}
+                        {latestEvidence && (
+                          <div style={{ fontSize: '11px', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <span>
+                              Evidence: <b style={{ color: latestEvidence.validationPassed ? '#6ee7b7' : '#fca5a5' }}>{latestEvidence.validationPassed ? 'Validation Passed' : 'Validation Failed'}</b>
+                            </span>
+                            <span>• Provenance: <code>{latestEvidence.evidenceTier}</code></span>
+                            <span>• Hash: <code>{latestEvidence.rawPayloadHash.slice(0, 12)}</code></span>
                           </div>
                         )}
 
@@ -874,11 +1696,34 @@ export const WorkflowWorkspace: React.FC = () => {
                               padding: '12px'
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
                               <span style={{ fontSize: '12px', fontWeight: 600, color: '#10b981', display: 'flex', alignItems: 'center', gap: '6px' }}>
                                 <CheckCircle2 size={13} /> Captured Response from {stepResp.provider} ({stepResp.captureMethod})
                               </span>
                               <div style={{ display: 'flex', gap: '6px' }}>
+                                <button
+                                  onClick={async () => {
+                                    setSelectedResponseId(stepResp.id);
+                                    const revs = await getReviews(stepResp.id);
+                                    setActiveReviews(revs);
+                                    setActiveSubTab('review');
+                                  }}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: 'rgba(168, 85, 247, 0.2)',
+                                    border: '1px solid #a855f7',
+                                    color: '#d8b4fe',
+                                    borderRadius: '4px',
+                                    padding: '4px 8px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  <UserCheck size={12} /> Review &amp; Approve
+                                </button>
                                 <button
                                   onClick={() => handleOpenCommitModal(stepResp)}
                                   style={{
@@ -1585,6 +2430,11 @@ export const WorkflowWorkspace: React.FC = () => {
                                     await recordHumanReviewDecision(rev.id, { status: 'approved' });
                                     const updated = await getReviews(activeResp.id);
                                     setActiveReviews(updated);
+                                    setStatusMessage('Review approved. You can now return to Execution Monitor to complete the workflow step.');
+                                    if (activeResp.workflowRunId) {
+                                      setSelectedRunId(activeResp.workflowRunId);
+                                      await refreshSelectedRun(activeResp.workflowRunId);
+                                    }
                                   }}
                                   style={{
                                     background: '#10b981',
@@ -1604,6 +2454,9 @@ export const WorkflowWorkspace: React.FC = () => {
                                     await recordHumanReviewDecision(rev.id, { status: 'rejected' });
                                     const updated = await getReviews(activeResp.id);
                                     setActiveReviews(updated);
+                                    if (activeResp.workflowRunId) {
+                                      await refreshSelectedRun(activeResp.workflowRunId);
+                                    }
                                   }}
                                   style={{
                                     background: '#ef4444',
@@ -2118,6 +2971,247 @@ export const WorkflowWorkspace: React.FC = () => {
                 }}
               >
                 Approve & Commit to Memory
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* ============================================================== */}
+      {/* MODAL 4: UNCERTAIN RETRY AUTHORIZATION MODAL                   */}
+      {/* ============================================================== */}
+      {retryAuthModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.75)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 5000,
+            padding: '20px'
+          }}
+        >
+          <div
+            style={{
+              background: '#0f172a',
+              border: '1px solid #f59e0b',
+              borderRadius: '12px',
+              padding: '24px',
+              width: '100%',
+              maxWidth: '560px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '16px'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <h3 style={{ fontSize: '16px', fontWeight: 600, color: '#fbbf24', margin: 0 }}>
+                Authorize Retry After Uncertain Outcome
+              </h3>
+              <button
+                onClick={() => setRetryAuthModal(null)}
+                style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <p style={{ fontSize: '12px', color: '#cbd5e1', margin: 0, lineHeight: 1.5 }}>
+              Attempt #{retryAuthModal.priorRecord.attemptNumber} (<code>{retryAuthModal.priorRecord.id}</code>) on step <b>{retryAuthModal.step.title || retryAuthModal.step.name}</b> ended with unresolved submission uncertainty.
+              {retryAuthModal.priorRecord.uncertaintyReason && (
+                <> Reason: <i>{retryAuthModal.priorRecord.uncertaintyReason}</i></>
+              )}
+            </p>
+
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '12px', color: '#fde68a', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={retryAckChecked}
+                onChange={e => setRetryAckChecked(e.target.checked)}
+              />
+              <span>
+                I acknowledge that the previous external attempt may have been submitted or executed, and I accept the risk of duplicate work.
+              </span>
+            </label>
+
+            <textarea
+              placeholder="Enter risk-acceptance rationale (required)..."
+              value={retryRationale}
+              onChange={e => setRetryRationale(e.target.value)}
+              rows={3}
+              style={{
+                width: '100%',
+                background: '#090d16',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '8px',
+                padding: '10px',
+                color: '#fff',
+                fontSize: '12px',
+                resize: 'vertical'
+              }}
+            />
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                onClick={() => setRetryAuthModal(null)}
+                style={{
+                  background: 'transparent',
+                  border: '1px solid var(--border-subtle)',
+                  color: '#94a3b8',
+                  borderRadius: '6px',
+                  padding: '8px 16px',
+                  fontSize: '13px',
+                  cursor: 'pointer'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleAuthorizeUncertainRetry}
+                disabled={!retryAckChecked || !retryRationale.trim()}
+                style={{
+                  background: !retryAckChecked || !retryRationale.trim() ? 'rgba(245, 158, 11, 0.3)' : '#f59e0b',
+                  border: 'none',
+                  color: '#000',
+                  borderRadius: '6px',
+                  padding: '8px 16px',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  cursor: !retryAckChecked || !retryRationale.trim() ? 'not-allowed' : 'pointer'
+                }}
+              >
+                Authorize &amp; Start Retry
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* ============================================================== */}
+      {/* MODAL 5: STEP CONTEXT INSPECTION MODAL                         */}
+      {/* ============================================================== */}
+      {contextPreviewModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.75)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 5000,
+            padding: '20px'
+          }}
+        >
+          <div
+            style={{
+              background: '#0f172a',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '12px',
+              padding: '24px',
+              width: '100%',
+              maxWidth: '720px',
+              maxHeight: '85vh',
+              overflowY: 'auto',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <h3 style={{ fontSize: '16px', fontWeight: 600, color: '#f8fafc', margin: 0 }}>
+                Step Context &amp; Provenance Inspector
+              </h3>
+              <button
+                onClick={() => setContextPreviewModal(null)}
+                style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ fontSize: '12px', color: '#94a3b8', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+              <span>Project: <code>{contextPreviewModal.projectId}</code></span>
+              <span>Tokens: <b>{contextPreviewModal.totalTokenEstimate}</b> / {contextPreviewModal.maxTokenBudget}</span>
+              {contextPreviewModal.contextSnapshotId && (
+                <span>Snapshot: <code>{contextPreviewModal.contextSnapshotId}</code></span>
+              )}
+              {contextPreviewModal.contextContentHash && (
+                <span>Hash: <code>{contextPreviewModal.contextContentHash.slice(0, 12)}</code></span>
+              )}
+            </div>
+
+            <div>
+              <h4 style={{ fontSize: '13px', fontWeight: 600, color: '#38bdf8', margin: '0 0 8px 0' }}>
+                Retrieved Project Context ({contextPreviewModal.includedItems.length})
+              </h4>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {contextPreviewModal.includedItems.map(item => (
+                  <div
+                    key={item.recordId}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      background: 'rgba(255,255,255,0.03)',
+                      border: '1px solid var(--border-subtle)',
+                      fontSize: '11px'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', color: '#f8fafc', fontWeight: 600 }}>
+                      <span>[{item.entityType.toUpperCase()}] {item.title}</span>
+                      <span style={{ color: '#6ee7b7' }}>{item.status}</span>
+                    </div>
+                    <div style={{ color: '#94a3b8', marginTop: '2px' }}>{item.inclusionReason}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <h4 style={{ fontSize: '13px', fontWeight: 600, color: '#c084fc', margin: '0 0 8px 0' }}>
+                Upstream Workflow Outputs Included ({contextPreviewModal.upstreamOutputs.length})
+              </h4>
+              {contextPreviewModal.upstreamOutputs.length === 0 ? (
+                <div style={{ fontSize: '12px', color: '#64748b' }}>No prior step outputs in this workflow run yet.</div>
+              ) : (
+                contextPreviewModal.upstreamOutputs.map(up => (
+                  <div
+                    key={up.stepId}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      background: 'rgba(168,85,247,0.06)',
+                      border: '1px solid rgba(168,85,247,0.25)',
+                      fontSize: '11px',
+                      marginBottom: '6px'
+                    }}
+                  >
+                    <div style={{ color: '#e9d5ff', fontWeight: 600 }}>
+                      {up.title} ({up.provider}, {up.captureMethod}, status: {up.verificationStatus})
+                    </div>
+                    <pre style={{ margin: '4px 0 0 0', color: '#cbd5e1', whiteSpace: 'pre-wrap' }}>{up.excerpt}</pre>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                onClick={() => setContextPreviewModal(null)}
+                style={{
+                  background: '#0284c7',
+                  border: 'none',
+                  color: '#fff',
+                  borderRadius: '6px',
+                  padding: '8px 16px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                Close
               </button>
             </div>
           </div>

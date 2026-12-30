@@ -49,7 +49,11 @@ const VALID_ROLES: { id: AgentRoleType; label: string; isReadOnly: boolean }[] =
   { id: 'custom', label: 'Custom Specialist', isReadOnly: false }
 ];
 
-export const PromptPlanner: React.FC = () => {
+interface PromptPlannerProps {
+  onCompiledWorkflow?: (workflowRunId: string) => void;
+}
+
+export const PromptPlanner: React.FC<PromptPlannerProps> = ({ onCompiledWorkflow }) => {
   const { activeProjectId } = useApp();
 
   // Prompt input state
@@ -66,8 +70,12 @@ export const PromptPlanner: React.FC = () => {
   const [saving, setSaving] = useState<boolean>(false);
   const [approving, setApproving] = useState<boolean>(false);
   const [revising, setRevising] = useState<boolean>(false);
+  const [compiling, setCompiling] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  // Saved plans list
+  const [savedPlans, setSavedPlans] = useState<ExecutionPlanProposal[]>([]);
 
   // Active plan & draft state
   const [plan, setPlan] = useState<ExecutionPlanProposal | null>(null);
@@ -103,6 +111,84 @@ export const PromptPlanner: React.FC = () => {
       console.error('Failed to load snapshots:', err);
     }
   }, [activeProjectId]);
+
+  // Load persisted plans for active project
+  const loadSavedPlans = useCallback(async () => {
+    if (!activeProjectId || !window.mindmeshApi) {
+      setSavedPlans([]);
+      return;
+    }
+    try {
+      const res = await window.mindmeshApi.planningListPlans(activeProjectId);
+      if (res.ok) {
+        setSavedPlans(res.data);
+        setPlan(prev => {
+          if (prev && prev.projectId === activeProjectId) return prev;
+          if (res.data.length > 0) {
+            const latest = res.data[0];
+            setDraftTitle(latest.title);
+            setDraftTasks(latest.tasks);
+            setValidationResult(latest.validation);
+            setHasUnsavedChanges(false);
+            loadSnapshots(latest.id);
+            return latest;
+          }
+          setDraftTitle('');
+          setDraftTasks([]);
+          setValidationResult(null);
+          return null;
+        });
+      }
+    } catch (err) {
+      console.error('Failed to load saved plans:', err);
+    }
+  }, [activeProjectId, loadSnapshots]);
+
+  useEffect(() => {
+    loadSavedPlans();
+  }, [loadSavedPlans]);
+
+  const handleSelectSavedPlan = async (planId: string) => {
+    const chosen = savedPlans.find(p => p.id === planId);
+    if (!chosen) return;
+    setPlan(chosen);
+    setDraftTitle(chosen.title);
+    setDraftTasks(chosen.tasks);
+    setValidationResult(chosen.validation);
+    setHasUnsavedChanges(false);
+    setErrorMessage(null);
+    await loadSnapshots(chosen.id);
+  };
+
+  // 7. Compile Approved Plan into Executable Workflow Run
+  const handleCompileApprovedPlan = async () => {
+    if (!plan || !activeProjectId || !window.mindmeshApi) return;
+    if (plan.status !== 'approved') {
+      setErrorMessage('Approve the plan before compiling it into an executable workflow.');
+      return;
+    }
+    setCompiling(true);
+    setErrorMessage(null);
+    try {
+      const res = await window.mindmeshApi.planningCompileApprovedPlan(plan.id, activeProjectId);
+      if (res.ok) {
+        setPlan(prev => prev ? { ...prev, workflowRunId: res.data.workflowRunId } : null);
+        setSuccessMessage(
+          `Compiled approved plan (v${res.data.version}) into workflow "${res.data.workflowRunId}" (${res.data.stepCount} step(s), ${res.data.dependencyCount} dependency edge(s)).`
+        );
+        await loadSavedPlans();
+        if (onCompiledWorkflow) {
+          onCompiledWorkflow(res.data.workflowRunId);
+        }
+      } else {
+        setErrorMessage(`Compilation failed: ${res.error.message}`);
+      }
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompiling(false);
+    }
+  };
 
   // Track unsaved changes
   useEffect(() => {
@@ -148,6 +234,7 @@ export const PromptPlanner: React.FC = () => {
         setHasUnsavedChanges(false);
         setSuccessMessage(`Plan draft created and persisted (v${res.data.version}).`);
         await loadSnapshots(res.data.id);
+        await loadSavedPlans();
       } else {
         setErrorMessage(res.error.message);
       }
@@ -315,8 +402,9 @@ export const PromptPlanner: React.FC = () => {
           approvedBy: snap.approvedBy,
           approvedAt: snap.approvedAt
         } : null);
-        setSuccessMessage('Plan approved and immutable snapshot created.');
+        setSuccessMessage('Plan approved and immutable snapshot created. Ready to compile into an executable workflow.');
         await loadSnapshots(plan.id);
+        await loadSavedPlans();
       } else {
         setErrorMessage(`Approval failed: ${res.error.message}`);
       }
@@ -479,7 +567,7 @@ export const PromptPlanner: React.FC = () => {
           }}
         >
           <Sparkles size={11} />
-          In-App Automated Execution Capable [Execution Disabled in Stage D]
+          Direct Local HTTP (Ollama) — Manual Handoff Also Available
         </span>
       );
     }
@@ -532,7 +620,7 @@ export const PromptPlanner: React.FC = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', flex: 1, paddingBottom: '40px' }}>
-      {/* Execution Boundary Safeguard Banner */}
+      {/* Execution Pipeline Status Banner */}
       <div
         style={{
           display: 'flex',
@@ -549,22 +637,63 @@ export const PromptPlanner: React.FC = () => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <Shield size={16} color="#38bdf8" />
           <span>
-            <strong style={{ color: '#f8fafc' }}>Stage D Boundary:</strong> Prompt planning, editable recommendations, and explicit approval active. Execution disabled in Stage D (no tasks dispatched to agents or workflows).
+            <strong style={{ color: '#f8fafc' }}>Execution Pipeline Active:</strong> Plan objectives → Review &amp; approve → Compile to DAG workflow → Execute via manual assistant handoff &amp; import response (cloud auto-submit is not enabled).
           </span>
         </div>
         <span
           style={{
-            background: 'rgba(56, 189, 248, 0.15)',
-            color: '#38bdf8',
+            background: 'rgba(16, 185, 129, 0.15)',
+            color: '#6ee7b7',
             padding: '2px 8px',
             borderRadius: '4px',
             fontSize: '11px',
             fontWeight: 600
           }}
         >
-          Phase Zero / Stage D
+          E.3.1 Integrity Active
         </span>
       </div>
+
+      {/* Saved Plans Selector Bar */}
+      {savedPlans.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            padding: '10px 16px',
+            background: 'var(--bg-card)',
+            border: '1px solid var(--border-subtle)',
+            borderRadius: '10px',
+            flexWrap: 'wrap'
+          }}
+        >
+          <span style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
+            Saved Project Plans ({savedPlans.length}):
+          </span>
+          <select
+            value={plan?.id || ''}
+            onChange={e => handleSelectSavedPlan(e.target.value)}
+            style={{
+              flex: 1,
+              minWidth: '240px',
+              padding: '6px 10px',
+              borderRadius: '6px',
+              background: '#090d16',
+              border: '1px solid var(--border-subtle)',
+              color: '#f8fafc',
+              fontSize: '12px'
+            }}
+          >
+            {savedPlans.map(sp => (
+              <option key={sp.id} value={sp.id}>
+                [{sp.status.toUpperCase()} v{sp.version}] {sp.title}{sp.workflowRunId ? ' (Compiled)' : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Alerts & Notifications */}
       {errorMessage && (
@@ -844,42 +973,73 @@ export const PromptPlanner: React.FC = () => {
                 padding: '16px 20px',
                 background: 'rgba(16, 185, 129, 0.15)',
                 border: '1px solid #10b981',
-                borderRadius: '12px'
+                borderRadius: '12px',
+                flexWrap: 'wrap',
+                gap: '12px'
               }}
             >
               <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
                 <CheckCircle2 size={24} color="#10b981" style={{ marginTop: '2px' }} />
                 <div>
                   <h4 style={{ fontSize: '15px', fontWeight: 600, color: '#6ee7b7', margin: 0 }}>
-                    Approved plan snapshot saved. Awaiting execution scheduling (Stage E).
+                    {plan.workflowRunId
+                      ? 'Approved plan snapshot compiled to executable workflow.'
+                      : 'Approved plan snapshot saved. Ready to compile and execute.'}
                   </h4>
                   <p style={{ fontSize: '12px', color: '#cbd5e1', margin: '4px 0 0 0' }}>
-                    Approved by <strong style={{ color: '#fff' }}>{plan.approvedBy || 'local_desktop_user'}</strong> at {plan.approvedAt ? new Date(plan.approvedAt).toLocaleString() : 'just now'}. Plan is immutable at version {plan.approvedVersion || plan.version}.
+                    Approved by <strong style={{ color: '#fff' }}>{plan.approvedBy || 'local_desktop_user'}</strong> at {plan.approvedAt ? new Date(plan.approvedAt).toLocaleString() : 'just now'}. Immutable at version {plan.approvedVersion || plan.version}.
+                    {plan.workflowRunId && (
+                      <> • Run ID: <code>{plan.workflowRunId}</code></>
+                    )}
                   </p>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleCreateRevisionDraft}
-                disabled={revising}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '8px 16px',
-                  borderRadius: '6px',
-                  background: 'rgba(255, 255, 255, 0.1)',
-                  border: '1px solid rgba(255, 255, 255, 0.2)',
-                  color: '#ffffff',
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  cursor: revising ? 'not-allowed' : 'pointer'
-                }}
-              >
-                {revising ? <RotateCw size={14} className="animate-spin" /> : <Plus size={14} />}
-                <span>Create New Revision Draft</span>
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={handleCompileApprovedPlan}
+                  disabled={compiling}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '8px 16px',
+                    borderRadius: '6px',
+                    background: '#0284c7',
+                    border: 'none',
+                    color: '#ffffff',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    cursor: compiling ? 'not-allowed' : 'pointer'
+                  }}
+                >
+                  {compiling ? <RotateCw size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                  <span>{plan.workflowRunId ? 'Open Compiled Workflow' : 'Compile & Open Workflow'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleCreateRevisionDraft}
+                  disabled={revising}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '8px 16px',
+                    borderRadius: '6px',
+                    background: 'rgba(255, 255, 255, 0.1)',
+                    border: '1px solid rgba(255, 255, 255, 0.2)',
+                    color: '#ffffff',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    cursor: revising ? 'not-allowed' : 'pointer'
+                  }}
+                >
+                  {revising ? <RotateCw size={14} className="animate-spin" /> : <Plus size={14} />}
+                  <span>Create New Revision Draft</span>
+                </button>
+              </div>
             </div>
           )}
 

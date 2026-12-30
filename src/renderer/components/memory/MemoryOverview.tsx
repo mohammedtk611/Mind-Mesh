@@ -105,6 +105,14 @@ export const MemoryOverview: React.FC = () => {
 
           <div style={{ display: 'flex', gap: '8px' }}>
             <button
+              className="btn-primary"
+              onClick={() => setMemoryTab('orchestration')}
+              style={{ fontSize: '12px', padding: '6px 12px', gap: '6px' }}
+            >
+              <Sparkles size={14} />
+              <span>Plan &amp; Execute Objective</span>
+            </button>
+            <button
               className="btn-secondary"
               onClick={() => setMemoryTab('handoffs')}
               style={{ fontSize: '12px', padding: '6px 12px', gap: '6px' }}

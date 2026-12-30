@@ -8,8 +8,9 @@ export const ConfirmationModal: React.FC = () => {
   if (!confirmModal || !confirmModal.isOpen) return null;
 
   const handleConfirm = () => {
-    confirmModal.onConfirm();
+    const callback = confirmModal.onConfirm;
     closeConfirmModal();
+    callback();
   };
 
   return (

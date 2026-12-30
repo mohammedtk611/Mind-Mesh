@@ -46,8 +46,15 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     await SqliteDatabase.resetInstance();
   });
 
+  // Minimal test fixture type matching the fields needed by compileApprovedPlan
+  type MinimalPlannedTask = Pick<PlannedTaskProposal, 'id' | 'title' | 'dependencies'> & Partial<PlannedTaskProposal>;
+
   // Helper to compile a structured task plan into a persistent workflow run
-  async function compilePlan(tasks: PlannedTaskProposal[], maxParallel = 2, projectId = PROJ_ID): Promise<string> {
+  async function compilePlan(
+    tasks: MinimalPlannedTask[],
+    maxParallel = 2,
+    projectId = PROJ_ID
+  ): Promise<string> {
     const planId = `plan-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     const now = new Date().toISOString();
 
@@ -95,7 +102,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
   // =========================================================================
   describe('1. DAG Correctness & Dependency Resolution', () => {
     it('E2-DAG-1. Linear dependency chain: steps unlock strictly one after another (A -> B -> C)', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 'task-a', title: 'Step A', dependencies: [] },
         { id: 'task-b', title: 'Step B', dependencies: ['task-a'] },
         { id: 'task-c', title: 'Step C', dependencies: ['task-b'] }
@@ -148,7 +155,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-DAG-2. Parallel branches: independent root steps become ready simultaneously', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 'root-1', title: 'Branch 1', dependencies: [] },
         { id: 'root-2', title: 'Branch 2', dependencies: [] }
       ];
@@ -161,7 +168,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-DAG-3. Diamond graph (A -> B, A -> C, {B, C} -> D): D unlocks only after BOTH B and C complete', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 'task-a', title: 'Step A (Root)', dependencies: [] },
         { id: 'task-b', title: 'Step B (Branch 1)', dependencies: ['task-a'] },
         { id: 'task-c', title: 'Step C (Branch 2)', dependencies: ['task-a'] },
@@ -172,10 +179,10 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
       await scheduler.startWorkflow(runId);
 
       const graph1 = (await scheduler.getExecutionGraph(runId))!;
-      const stepA = graph1.steps.find((s) => s.title.includes('Step A'))!;
-      const stepB = graph1.steps.find((s) => s.title.includes('Step B'))!;
-      const stepC = graph1.steps.find((s) => s.title.includes('Step C'))!;
-      const stepD = graph1.steps.find((s) => s.title.includes('Step D'))!;
+      const stepA = graph1.steps.find((s) => (s.title || '').includes('Step A'))!;
+      const stepB = graph1.steps.find((s) => (s.title || '').includes('Step B'))!;
+      const stepC = graph1.steps.find((s) => (s.title || '').includes('Step C'))!;
+      const stepD = graph1.steps.find((s) => (s.title || '').includes('Step D'))!;
 
       // Complete A -> B and C become ready and claimed
       await scheduler.startStepExecution(stepA.id);
@@ -208,7 +215,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-DAG-4. Multiple roots converging into a single sink ({Root1, Root2} -> Sink)', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 'root-1', title: 'Root 1', dependencies: [] },
         { id: 'root-2', title: 'Root 2', dependencies: [] },
         { id: 'sink', title: 'Sink', dependencies: ['root-1', 'root-2'] }
@@ -302,7 +309,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
   describe('2. Concurrency Management & Persistent Step Claiming', () => {
     it('E2-SCHED-1. Respects max_parallel_steps concurrency limit', async () => {
       // 4 independent roots, max_parallel = 2
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: [] },
         { id: 't3', title: 'Task 3', dependencies: [] },
@@ -332,7 +339,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-SCHED-2. Deterministic step claiming order (step_index ASC, id ASC)', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 'task-z', title: 'Task Z (Index 0)', dependencies: [] },
         { id: 'task-a', title: 'Task A (Index 1)', dependencies: [] },
         { id: 'task-m', title: 'Task M (Index 2)', dependencies: [] }
@@ -354,7 +361,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-SCHED-3. Concurrent worker claim races cannot double-claim or exceed capacity', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: [] }
       ];
@@ -385,8 +392,8 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-SCHED-4. Workflow isolation: concurrent workflows execute independently', async () => {
-      const tasks1: PlannedTaskProposal[] = [{ id: 't1', title: 'Proj1 Task', dependencies: [] }];
-      const tasks2: PlannedTaskProposal[] = [{ id: 't2', title: 'Proj2 Task', dependencies: [] }];
+      const tasks1: MinimalPlannedTask[] = [{ id: 't1', title: 'Proj1 Task', dependencies: [] }];
+      const tasks2: MinimalPlannedTask[] = [{ id: 't2', title: 'Proj2 Task', dependencies: [] }];
 
       const run1 = await compilePlan(tasks1, 1, PROJ_ID);
       const run2 = await compilePlan(tasks2, 1, OTHER_PROJ_ID);
@@ -409,7 +416,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
   // =========================================================================
   describe('3. Workflow Controls: Pause, Resume, and Cancellation', () => {
     it('E2-CTRL-1. Pause blocks new claims while preserving in-progress work', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: [] }
       ];
@@ -440,7 +447,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-CTRL-2. Resume restores execution, reconciles dependencies and claims capacity', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: ['t1'] }
       ];
@@ -461,7 +468,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-CTRL-3. Cancellation marks unstarted steps as cancelled and halts claims', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: ['t1'] }
       ];
@@ -481,7 +488,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-CTRL-4. Rejects invalid state transitions with descriptive errors', async () => {
-      const tasks: PlannedTaskProposal[] = [{ id: 't1', title: 'Task 1', dependencies: [] }];
+      const tasks: MinimalPlannedTask[] = [{ id: 't1', title: 'Task 1', dependencies: [] }];
       const runId = await compilePlan(tasks, 1);
 
       // Cannot resume a workflow that is not paused
@@ -505,7 +512,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
   // =========================================================================
   describe('4. Failure Handling & Bounded Retries', () => {
     it('E2-FAIL-1. Step failure cascades skips to downstream dependent steps and marks run failed', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: ['t1'] },
         { id: 't3', title: 'Task 3', dependencies: ['t2'] }
@@ -528,7 +535,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-FAIL-2. Bounded retries: auto-retry increments retry_count up to max_attempts', async () => {
-      const tasks: PlannedTaskProposal[] = [{ id: 't1', title: 'Flaky Task', dependencies: [] }];
+      const tasks: MinimalPlannedTask[] = [{ id: 't1', title: 'Flaky Task', dependencies: [] }];
       const runId = await compilePlan(tasks, 1);
       const startRes = await scheduler.startWorkflow(runId);
       const step = startRes.claimedSteps[0];
@@ -554,7 +561,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-FAIL-3. Manual retry revives failed step, un-skips downstream dependents and resumes run', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: ['t1'] }
       ];
@@ -586,7 +593,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
   // =========================================================================
   describe('5. Crash Recovery & Audit Persistence', () => {
     it('E2-RECOV-1. Startup crash recovery marks in-progress steps failed with crash note and pauses run', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Active Task', dependencies: [] },
         { id: 't2', title: 'Pending Task', dependencies: ['t1'] }
       ];
@@ -610,7 +617,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2-AUDIT-1. Records atomic audit events across all lifecycle transitions', async () => {
-      const tasks: PlannedTaskProposal[] = [{ id: 't1', title: 'Audited Task', dependencies: [] }];
+      const tasks: MinimalPlannedTask[] = [{ id: 't1', title: 'Audited Task', dependencies: [] }];
       const runId = await compilePlan(tasks, 1);
 
       await scheduler.startWorkflow(runId);
@@ -640,7 +647,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
   describe('6. Stage E.2.1 Concurrency Hardening & Execution-State Semantics Suite (Workstream F)', () => {
     // F.1: Concurrency limit 1, 2 simultaneous scheduler invocations with 2 ready steps
     it('E2.1-ADV-1. Concurrency limit 1: simultaneous scheduler invocations claim at most 1 step', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: [] }
       ];
@@ -665,7 +672,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.2: Concurrency limit 2, 2 simultaneous scheduler invocations with 4+ ready steps
     it('E2.1-ADV-2. Concurrency limit 2: simultaneous scheduler invocations with 4+ ready steps never exceed max_parallel_steps', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: [] },
         { id: 't3', title: 'Task 3', dependencies: [] },
@@ -696,7 +703,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.3: Multiple concurrent invocations attempting to claim the same step
     it('E2.1-ADV-3. Concurrent invocations targeting the same step cannot double-claim', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Single Ready Task', dependencies: [] }
       ];
       const runId = await compilePlan(tasks, 2);
@@ -715,11 +722,11 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.4: Workflow isolation under concurrent scheduling
     it('E2.1-ADV-4. Concurrent scheduling across multiple workflows maintains complete isolation', async () => {
-      const tasks1: PlannedTaskProposal[] = [
+      const tasks1: MinimalPlannedTask[] = [
         { id: 't1-1', title: 'W1-T1', dependencies: [] },
         { id: 't1-2', title: 'W1-T2', dependencies: [] }
       ];
-      const tasks2: PlannedTaskProposal[] = [
+      const tasks2: MinimalPlannedTask[] = [
         { id: 't2-1', title: 'W2-T1', dependencies: [] },
         { id: 't2-2', title: 'W2-T2', dependencies: [] }
       ];
@@ -740,7 +747,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.5: Transaction rollback during claim allocation
     it('E2.1-ADV-5. Transaction rollback during claim leaves database in consistent state', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Atomic Task', dependencies: [] }
       ];
       const runId = await compilePlan(tasks, 1);
@@ -762,7 +769,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.6: Pause racing with scheduler invocation
     it('E2.1-ADV-6. Pause racing with claim rejects new claims immediately', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] }
       ];
       const runId = await compilePlan(tasks, 1);
@@ -779,7 +786,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.7: Cancellation racing with scheduler invocation
     it('E2.1-ADV-7. Cancellation distinguishes unstarted steps from active steps with unconfirmed note', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Executing Task', dependencies: [] },
         { id: 't2', title: 'Claimed Task', dependencies: [] },
         { id: 't3', title: 'Pending Task', dependencies: ['t1'] }
@@ -819,7 +826,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     // F.8: Diamond DAG selective retry: retrying one prerequisite does NOT make sink ready if other failed
     it('E2.1-ADV-8. Diamond DAG selective retry: sink remains skipped while other prerequisite remains failed', async () => {
       // Root -> {A, B} -> Sink
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 'root', title: 'Root', dependencies: [] },
         { id: 'branch-a', title: 'Branch A', dependencies: ['root'] },
         { id: 'branch-b', title: 'Branch B', dependencies: ['root'] },
@@ -863,7 +870,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.9: Crash recovery state distinction & idempotency
     it('E2.1-ADV-9. Crash recovery distinguishes claimed vs in-progress steps and is strictly idempotent', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task Claimed', dependencies: [] },
         { id: 't2', title: 'Task InProgress', dependencies: [] }
       ];
@@ -910,7 +917,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // F.10: CompleteStep requires in_progress, strictly rejects claimed, pending, or terminal
     it('E2.1-ADV-10. CompleteStep requires in_progress, strictly rejects claimed, pending, or terminal', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: ['t1'] }
       ];
@@ -948,7 +955,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
   describe('7. Stage E.2.2 State-Machine Consistency & Multi-Connection Verification Suite', () => {
     // Workstream A: Claim/Execution Separation
     it('E2.2-A1. completeStep strictly rejects every non-in_progress status', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Step 1', dependencies: [] },
         { id: 't2', title: 'Step 2', dependencies: ['t1'] }
       ];
@@ -977,7 +984,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2.2-A2. startStepExecution idempotency and non-claimed status rejection', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Root Step', dependencies: [] },
         { id: 't2', title: 'Child Step', dependencies: ['t1'] }
       ];
@@ -1007,7 +1014,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // Workstream B: Active Concurrency Accounting & Extended States
     it('E2.2-B1. Steps in awaiting_input consume concurrency slots and block new claims', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Input Step', dependencies: [] },
         { id: 't2', title: 'Ready Step', dependencies: [] }
       ];
@@ -1030,7 +1037,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2.2-B2. Cancellation handles claimed, in_progress, and awaiting_input with truthful notes', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Claimed Step', dependencies: [] },
         { id: 't2', title: 'InProgress Step', dependencies: [] },
         { id: 't3', title: 'AwaitingInput Step', dependencies: [] }
@@ -1068,7 +1075,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2.2-B3. Crash recovery distinguishes claimed, in_progress, and awaiting_input', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Claimed', dependencies: [] },
         { id: 't2', title: 'Executing', dependencies: [] },
         { id: 't3', title: 'Awaiting', dependencies: [] }
@@ -1130,7 +1137,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
         const sched1 = new WorkflowSchedulerService(conn1, new EventService(conn1));
         const sched2 = new WorkflowSchedulerService(conn2, new EventService(conn2));
 
-        const tasks: PlannedTaskProposal[] = [
+        const tasks: MinimalPlannedTask[] = [
           { id: 't1', title: 'Task 1', dependencies: [] },
           { id: 't2', title: 'Task 2', dependencies: [] }
         ];
@@ -1215,7 +1222,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
         const sched1 = new WorkflowSchedulerService(conn1, new EventService(conn1));
         const sched2 = new WorkflowSchedulerService(conn2, new EventService(conn2));
 
-        const tasks: PlannedTaskProposal[] = [
+        const tasks: MinimalPlannedTask[] = [
           { id: 't1', title: 'Task 1', dependencies: [] },
           { id: 't2', title: 'Task 2', dependencies: [] },
           { id: 't3', title: 'Task 3', dependencies: [] },
@@ -1323,7 +1330,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // Workstream D: Concurrency Race Verification
     it('E2.2-D1. Atomic query prevents claim if workflow pause commits simultaneously', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] }
       ];
       const runId = await compilePlan(tasks, 1);
@@ -1336,7 +1343,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2.2-D2. Atomic query prevents claim if workflow cancellation commits simultaneously', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] }
       ];
       const runId = await compilePlan(tasks, 1);
@@ -1349,7 +1356,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     // Workstream E: Recovery and Retry Verification
     it('E2.2-E1. retryStep executes atomically inside withTransaction and rolls back on failure', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] }
       ];
       const runId = await compilePlan(tasks, 1);
@@ -1368,7 +1375,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
     });
 
     it('E2.2-E2. retryStep strictly enforces RETRIABLE_STEP_STATUSES (only failed or cancelled)', async () => {
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 't1', title: 'Task 1', dependencies: [] },
         { id: 't2', title: 'Task 2', dependencies: ['t1'] }
       ];
@@ -1394,7 +1401,7 @@ describe('Stage E.2 — DAG Dependency Resolution & Core Scheduling Engine Suite
 
     it('E2.2-E3. Multi-hop un-skipping in diamond DAG on retry', async () => {
       // Root -> {BranchA, BranchB} -> Sink
-      const tasks: PlannedTaskProposal[] = [
+      const tasks: MinimalPlannedTask[] = [
         { id: 'root', title: 'Root', dependencies: [] },
         { id: 'branch-a', title: 'Branch A', dependencies: ['root'] },
         { id: 'branch-b', title: 'Branch B', dependencies: ['root'] },

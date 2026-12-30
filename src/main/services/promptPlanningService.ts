@@ -1101,6 +1101,18 @@ export class PromptPlanningService {
   }
 
   /**
+   * Lists all execution plans for a project ordered by most recently updated.
+   */
+  public async listPlans(projectId: string): Promise<ExecutionPlanProposal[]> {
+    await this.db.initialize();
+    const res = await this.db.query<any>(
+      'SELECT * FROM execution_plans WHERE project_id = $1 ORDER BY updated_at DESC;',
+      [projectId]
+    );
+    return res.rows.map(r => this.mapRowToPlan(r));
+  }
+
+  /**
    * Retrieves an execution plan proposal by ID.
    */
   public async getPlan(planId: string, projectId?: string): Promise<ExecutionPlanProposal | null> {

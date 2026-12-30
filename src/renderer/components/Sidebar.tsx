@@ -20,7 +20,8 @@ export const Sidebar: React.FC = () => {
     toggleSidebar,
     openProjectModal,
     openConfirmModal,
-    deleteProject
+    deleteProject,
+    refreshProjectsAfterPurge
   } = useApp();
 
   const handleDelete = (e: React.MouseEvent, id: string, name: string) => {
@@ -35,8 +36,35 @@ export const Sidebar: React.FC = () => {
       description: `Are you sure you want to delete "${name}"? This action cannot be undone.`,
       confirmText: 'Delete Project',
       isDanger: true,
-      onConfirm: () => {
-        deleteProject(id);
+      onConfirm: async () => {
+        try {
+          await deleteProject(id);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('PURGE_AUTHORIZATION_REQUIRED') && window.mindmeshApi) {
+            openConfirmModal({
+              title: 'Authorized Purge Required',
+              description: `"${name}" contains protected execution & evidence records. Ordinary deletion is blocked. Confirming below will generate a single-use cryptographic purge authorization, remove all project-owned records atomically, and preserve an immutable system audit log entry.`,
+              confirmText: 'Authorize & Purge Project',
+              isDanger: true,
+              onConfirm: async () => {
+                try {
+                  const req = await window.mindmeshApi.purgeRequestAuthorization({
+                    projectId: id,
+                    requestedBy: 'local_desktop_user',
+                    reason: `User confirmed authorized purge of project "${name}" from Sidebar`
+                  });
+                  await window.mindmeshApi.purgeExecute(id, req.rawToken, 'local_desktop_user');
+                  await refreshProjectsAfterPurge(id);
+                } catch (purgeErr: unknown) {
+                  alert(`Authorized purge failed: ${purgeErr instanceof Error ? purgeErr.message : String(purgeErr)}`);
+                }
+              }
+            });
+          } else {
+            alert(`Failed to delete project: ${msg}`);
+          }
+        }
       }
     });
   };

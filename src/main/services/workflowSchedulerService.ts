@@ -93,7 +93,7 @@ export class WorkflowSchedulerService {
    * 4. A step whose prerequisite failed, cancelled, or skipped cascades to 'skipped'.
    * 5. Cycles or corrupted dependencies are detected and fail safely without infinite loops.
    */
-  public async resolveStepReadiness(workflowRunId: string, client?: any): Promise<ResolveReadinessResult> {
+  public async resolveStepReadiness(workflowRunId: string, client?: SqliteDatabase): Promise<ResolveReadinessResult> {
     const runner = client || this.db;
     const now = new Date().toISOString();
 
@@ -293,10 +293,10 @@ export class WorkflowSchedulerService {
   public async claimReadySteps(
     workflowRunId: string,
     limit?: number,
-    client?: any
+    client?: SqliteDatabase
   ): Promise<ClaimReadyStepsResult> {
     return await this.db.withTransaction(async (txClient) => {
-      const runner = txClient || client || this.db;
+      const runner: SqliteDatabase = txClient || client || this.db;
       const now = new Date().toISOString();
 
       // 1. Fetch workflow run and verify it is running
@@ -397,7 +397,7 @@ export class WorkflowSchedulerService {
    * Explicitly transitions a claimed step to in_progress execution.
    * Enforces strict separation between scheduler claim reservation and actual execution.
    */
-  public async startStepExecution(stepId: string, client?: any): Promise<WorkflowStep> {
+  public async startStepExecution(stepId: string, client?: SqliteDatabase): Promise<WorkflowStep> {
     const runner = client || this.db;
     const now = new Date().toISOString();
 
@@ -446,7 +446,7 @@ export class WorkflowSchedulerService {
    * Starts a workflow run: validates preconditions, transitions status to 'running',
    * resolves DAG dependencies, and claims initial eligible steps.
    */
-  public async startWorkflow(workflowRunId: string, client?: any): Promise<StartWorkflowResult> {
+  public async startWorkflow(workflowRunId: string, client?: SqliteDatabase): Promise<StartWorkflowResult> {
     return await this.withRunLock(workflowRunId, async () => {
       const runner = client || this.db;
       const now = new Date().toISOString();
@@ -504,7 +504,7 @@ export class WorkflowSchedulerService {
    * Pauses an active workflow run: blocks new step claims immediately.
    * Any already in_progress steps continue their current work, but no new steps will be claimed.
    */
-  public async pauseWorkflow(workflowRunId: string, reason?: string, client?: any): Promise<WorkflowRun> {
+  public async pauseWorkflow(workflowRunId: string, reason?: string, client?: SqliteDatabase): Promise<WorkflowRun> {
     return await this.withRunLock(workflowRunId, async () => {
       const runner = client || this.db;
       const now = new Date().toISOString();
@@ -549,7 +549,7 @@ export class WorkflowSchedulerService {
    * Resumes a paused workflow run: transitions to 'running', reconciles DAG dependencies,
    * and claims available capacity up to max_parallel_steps.
    */
-  public async resumeWorkflow(workflowRunId: string, client?: any): Promise<ResumeWorkflowResult> {
+  public async resumeWorkflow(workflowRunId: string, client?: SqliteDatabase): Promise<ResumeWorkflowResult> {
     return await this.withRunLock(workflowRunId, async () => {
       const runner = client || this.db;
       const now = new Date().toISOString();
@@ -599,7 +599,7 @@ export class WorkflowSchedulerService {
    * Cancels a workflow run: marks pending, ready, and claimed steps as 'cancelled',
    * and records truthful cancellation state for active steps without falsely claiming provider confirmation.
    */
-  public async cancelWorkflow(workflowRunId: string, reason?: string, client?: any): Promise<WorkflowRun> {
+  public async cancelWorkflow(workflowRunId: string, reason?: string, client?: SqliteDatabase): Promise<WorkflowRun> {
     return await this.withRunLock(workflowRunId, async () => {
       const runner = client || this.db;
       const now = new Date().toISOString();
@@ -698,7 +698,7 @@ export class WorkflowSchedulerService {
   public async completeStep(
     stepId: string,
     output?: Record<string, unknown>,
-    client?: any
+    client?: SqliteDatabase
   ): Promise<CompleteStepResult> {
     const runner = client || this.db;
     const now = new Date().toISOString();
@@ -770,8 +770,8 @@ export class WorkflowSchedulerService {
     if (stepRow.reviewer_required === 1) {
       const reviewRes = await runner.query<any>(
         `SELECT * FROM reviews
-         WHERE workflow_run_id = $1 AND (workflow_step_id = $2 OR target_type = 'workflow_step')
-           AND status = 'approved';`,
+         WHERE workflow_run_id = $1 AND workflow_step_id = $2
+           AND human_approval_status = 'approved';`,
         [workflowRunId, stepId]
       );
       const approvalRes = await runner.query<any>(
@@ -892,7 +892,7 @@ export class WorkflowSchedulerService {
     stepId: string,
     errorMessage: string,
     options?: { autoRetry?: boolean },
-    client?: any
+    client?: SqliteDatabase
   ): Promise<FailStepResult> {
     const runner = client || this.db;
     const now = new Date().toISOString();
@@ -1016,7 +1016,7 @@ export class WorkflowSchedulerService {
    * Enforces max_attempts, resets status to 'ready' (if prerequisites met), un-skips downstream dependents,
    * and revives failed workflows back to 'running'.
    */
-  public async retryStep(stepId: string, client?: any): Promise<WorkflowStep> {
+  public async retryStep(stepId: string, client?: SqliteDatabase): Promise<WorkflowStep> {
     const runner = client || this.db;
     const now = new Date().toISOString();
 
@@ -1072,7 +1072,7 @@ export class WorkflowSchedulerService {
 
     return await this.withRunLock(workflowRunId, async () => {
       return await this.db.withTransaction(async (txClient) => {
-        const txRunner = client || txClient;
+        const txRunner: SqliteDatabase = client || txClient;
         const nextRetryCount = currentRetryCount + 1;
 
         // 1. Check if prerequisites of this step are completed

@@ -290,7 +290,7 @@ export class ContextService {
       const sql = `
         INSERT INTO handoffs (
           id, project_id, task_id, source_assistant_id, target_assistant_id, status, purpose, context_package, prepared_prompt, created_at
-        ) VALUES ($1, $2, $3, $4, 'ready', $5, $6, $7, $8)
+        ) VALUES ($1, $2, $3, $4, $5, 'ready', $6, $7, $8, $9)
         RETURNING *;
       `;
 

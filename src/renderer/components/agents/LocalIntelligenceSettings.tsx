@@ -30,6 +30,40 @@ export const LocalIntelligenceSettings: React.FC = () => {
   const [benchmarkMetrics, setBenchmarkMetrics] = useState<RetrievalBenchmarkMetric[]>([]);
   const [isBenchmarking, setIsBenchmarking] = useState(false);
 
+  // Local Ollama Execution Provider State
+  const [ollamaEndpoint, setOllamaEndpoint] = useState('http://localhost:11434');
+  const [ollamaHealth, setOllamaHealth] = useState<{ available: boolean; version?: string; modelCount?: number; error?: string; latencyMs?: number } | null>(null);
+  const [ollamaModels, setOllamaModels] = useState<Array<{ name: string; parameterSize?: string }>>([]);
+  const [ollamaChecking, setOllamaChecking] = useState(false);
+
+  const checkOllama = useCallback(async () => {
+    if (!window.mindmeshApi?.providerCheckOllamaHealth) return;
+    setOllamaChecking(true);
+    try {
+      const cfg = await window.mindmeshApi.providerGetOllamaConfig().catch(() => null);
+      const endpoint = cfg?.baseUrl || ollamaEndpoint;
+      if (cfg) setOllamaEndpoint(cfg.baseUrl);
+      const health = await window.mindmeshApi.providerCheckOllamaHealth(endpoint);
+      setOllamaHealth(health);
+      if (health.available) {
+        const models = await window.mindmeshApi.providerListOllamaModels(endpoint);
+        setOllamaModels(models);
+      } else {
+        setOllamaModels([]);
+      }
+    } catch (err: unknown) {
+      setOllamaHealth({ available: false, error: err instanceof Error ? err.message : String(err) });
+      setOllamaModels([]);
+    } finally {
+      setOllamaChecking(false);
+    }
+  }, [ollamaEndpoint]);
+
+  useEffect(() => {
+    checkOllama();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const loadStatusAndSettings = useCallback(async () => {
     if (!activeProjectId || !window.mindmeshApi) return;
     try {
@@ -149,11 +183,65 @@ export const LocalIntelligenceSettings: React.FC = () => {
       {/* Header */}
       <div>
         <h2 style={{ fontSize: '18px', fontWeight: 600, color: 'var(--text-main)', margin: '0 0 4px 0' }}>
-          Tiered Local Intelligence & Hybrid Semantic Memory
+          Tiered Local Intelligence &amp; Hybrid Semantic Memory
         </h2>
         <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
           Dual-engine local retrieval: Permanent 64-D deterministic vector engine + Optional local ONNX MiniLM transformer embeddings.
         </p>
+      </div>
+
+      {/* Ollama Local Model Execution Provider Card */}
+      <div style={{
+        background: 'var(--bg-surface)',
+        border: ollamaHealth?.available ? '1px solid rgba(16, 185, 129, 0.35)' : '1px solid var(--border-subtle)',
+        borderRadius: '8px',
+        padding: '16px 18px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+          <div>
+            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-main)' }}>
+              Ollama Local Execution Server ({ollamaEndpoint})
+            </div>
+            <div style={{ fontSize: '12px', color: ollamaHealth?.available ? '#6ee7b7' : '#fca5a5', marginTop: '2px' }}>
+              {ollamaChecking
+                ? 'Checking Ollama server availability...'
+                : ollamaHealth?.available
+                ? `Connected${ollamaHealth.version ? ` (v${ollamaHealth.version})` : ''} — ${ollamaModels.length} installed model(s)`
+                : ollamaHealth?.error || 'Ollama not reachable.'}
+            </div>
+          </div>
+          <button
+            onClick={checkOllama}
+            disabled={ollamaChecking}
+            className="btn btn-secondary"
+            style={{ fontSize: '12px', padding: '6px 12px', display: 'flex', alignItems: 'center', gap: '6px' }}
+          >
+            <RotateCw size={13} className={ollamaChecking ? 'animate-spin' : ''} />
+            <span>{ollamaHealth?.available ? 'Refresh' : 'Retry Connection'}</span>
+          </button>
+        </div>
+        {ollamaModels.length > 0 && (
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            {ollamaModels.map(m => (
+              <span
+                key={m.name}
+                style={{
+                  fontSize: '11px',
+                  padding: '2px 8px',
+                  borderRadius: '6px',
+                  background: 'rgba(16, 185, 129, 0.12)',
+                  border: '1px solid rgba(16, 185, 129, 0.3)',
+                  color: '#6ee7b7'
+                }}
+              >
+                {m.name}{m.parameterSize ? ` (${m.parameterSize})` : ''}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Enhanced Semantic Search Toggle & Configuration Card */}

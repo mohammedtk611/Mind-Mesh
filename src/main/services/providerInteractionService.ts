@@ -20,6 +20,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -32,6 +34,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -44,6 +48,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -56,6 +62,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -68,6 +76,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -80,6 +90,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -92,6 +104,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -104,6 +118,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -116,6 +132,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -127,7 +145,9 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canCopyPrompt: true,
     canManualImport: true,
     canAutoSubmit: true,
-    canAutoCapture: false,
+    canAutoCapture: true,
+    canDiscoverModels: true,
+    executionModeLabel: 'Direct Local HTTP (Ollama)',
     externalFallback: true
   },
   {
@@ -140,6 +160,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   },
   {
@@ -152,6 +174,8 @@ export const PROVIDER_CAPABILITIES: ProviderCapability[] = [
     canManualImport: true,
     canAutoSubmit: false,
     canAutoCapture: false,
+    canDiscoverModels: false,
+    executionModeLabel: 'Manual Webview Handoff',
     externalFallback: true
   }
 ];

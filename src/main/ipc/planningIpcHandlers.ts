@@ -261,6 +261,25 @@ export function registerPlanningIpcHandlers(
     }
   );
 
+  // 2a. List Plans for Project
+  ipc.handle(
+    'planning:listPlans',
+    async (
+      _event,
+      projectId: unknown
+    ): Promise<PlanningIpcResult<ExecutionPlanProposal[]>> => {
+      try {
+        if (typeof projectId !== 'string' || !projectId.trim()) {
+          return { ok: false, error: { code: 'INVALID_PAYLOAD', message: 'projectId must be a non-empty string.', field: 'projectId' } };
+        }
+        const plans = await planningService.listPlans(projectId.trim());
+        return { ok: true, data: plans };
+      } catch (err) {
+        return mapPlanningServiceError(err);
+      }
+    }
+  );
+
   // 2. Get Plan
   ipc.handle(
     'planning:getPlan',

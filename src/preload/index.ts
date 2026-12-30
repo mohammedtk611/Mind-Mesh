@@ -1053,6 +1053,9 @@ const api: MindMeshApi = {
   planningGeneratePlan: (projectId: string, prompt: string, preferences?: PlanningPreferences) => {
     return ipcRenderer.invoke('planning:generatePlan', projectId, prompt, preferences);
   },
+  planningListPlans: (projectId: string) => {
+    return ipcRenderer.invoke('planning:listPlans', projectId);
+  },
   planningGetPlan: (planId: string, projectId: string) => {
     return ipcRenderer.invoke('planning:getPlan', planId, projectId);
   },
@@ -1079,6 +1082,90 @@ const api: MindMeshApi = {
   },
   planningCompileApprovedPlan: (planId: string, projectId: string, options?: import('../shared/types').PlanCompilationOptions) => {
     return ipcRenderer.invoke('planning:compileApprovedPlan', planId, projectId, options);
+  },
+
+  // ============================================
+  // Stage E.3.1: Execution Dispatch, Evidence & Authorized Purge
+  // ============================================
+  executionPrepareStepDispatch: (stepId, options) => {
+    if (typeof stepId !== 'string' || !stepId.trim()) return Promise.reject(new Error('Invalid stepId'));
+    return ipcRenderer.invoke('execution:prepareStepDispatch', stepId, options);
+  },
+  executionTransitionState: (executionRecordId, targetState, options) => {
+    if (typeof executionRecordId !== 'string' || !executionRecordId.trim()) return Promise.reject(new Error('Invalid executionRecordId'));
+    return ipcRenderer.invoke('execution:transitionState', executionRecordId, targetState, options);
+  },
+  executionGetStepRecords: (workflowRunId, workflowStepId) => {
+    if (typeof workflowRunId !== 'string' || typeof workflowStepId !== 'string') return Promise.reject(new Error('Invalid run/step ID'));
+    return ipcRenderer.invoke('execution:getStepRecords', workflowRunId, workflowStepId);
+  },
+  executionImportStepResponse: (data) => {
+    if (!data || typeof data.projectId !== 'string' || typeof data.workflowRunId !== 'string' || typeof data.workflowStepId !== 'string') {
+      return Promise.reject(new Error('Invalid step response import payload'));
+    }
+    return ipcRenderer.invoke('execution:importStepResponse', data);
+  },
+  executionCompleteStep: (stepId, output) => {
+    if (typeof stepId !== 'string' || !stepId.trim()) return Promise.reject(new Error('Invalid stepId'));
+    return ipcRenderer.invoke('execution:completeStep', stepId, output);
+  },
+  executionFailStep: (stepId, errorMessage, options) => {
+    if (typeof stepId !== 'string' || !stepId.trim()) return Promise.reject(new Error('Invalid stepId'));
+    return ipcRenderer.invoke('execution:failStep', stepId, errorMessage, options);
+  },
+  executionCreateRetryAuthorization: (params) => {
+    if (!params || typeof params.priorExecutionRecordId !== 'string') return Promise.reject(new Error('Invalid retry authorization payload'));
+    return ipcRenderer.invoke('execution:createRetryAuthorization', params);
+  },
+  executionRevokeRetryAuthorization: (authorizationId, revokedBy) => {
+    if (typeof authorizationId !== 'string') return Promise.reject(new Error('Invalid authorizationId'));
+    return ipcRenderer.invoke('execution:revokeRetryAuthorization', authorizationId, revokedBy);
+  },
+  executionBindArtifact: (params) => {
+    if (!params || typeof params.executionRecordId !== 'string' || typeof params.artifactId !== 'string') {
+      return Promise.reject(new Error('Invalid artifact binding payload'));
+    }
+    return ipcRenderer.invoke('execution:bindArtifact', params);
+  },
+  purgeRequestAuthorization: (params) => {
+    if (!params || typeof params.projectId !== 'string') return Promise.reject(new Error('Invalid purge authorization request'));
+    return ipcRenderer.invoke('purge:requestAuthorization', params);
+  },
+  purgeExecute: (projectId, rawToken, operator) => {
+    if (typeof projectId !== 'string' || typeof rawToken !== 'string') return Promise.reject(new Error('Invalid purge execution payload'));
+    return ipcRenderer.invoke('purge:execute', projectId, rawToken, operator);
+  },
+  purgeRevokeAuthorization: (authorizationId, revokedBy) => {
+    if (typeof authorizationId !== 'string') return Promise.reject(new Error('Invalid authorizationId'));
+    return ipcRenderer.invoke('purge:revokeAuthorization', authorizationId, revokedBy);
+  },
+
+  // ============================================
+  // Prompt 2: Real Local Provider Adapter (Ollama) & Step Context Preview
+  // ============================================
+  providerCheckOllamaHealth: (endpoint) => {
+    return ipcRenderer.invoke('provider:checkOllamaHealth', endpoint);
+  },
+  providerListOllamaModels: (endpoint) => {
+    return ipcRenderer.invoke('provider:listOllamaModels', endpoint);
+  },
+  providerGetOllamaConfig: () => {
+    return ipcRenderer.invoke('provider:getOllamaConfig');
+  },
+  providerSetOllamaConfig: (config) => {
+    return ipcRenderer.invoke('provider:setOllamaConfig', config);
+  },
+  executionExecuteOllamaStep: (stepId, options) => {
+    if (typeof stepId !== 'string' || !stepId.trim()) return Promise.reject(new Error('Invalid stepId'));
+    return ipcRenderer.invoke('execution:executeOllamaStep', stepId, options);
+  },
+  executionCancelOllamaStep: (executionRecordId) => {
+    if (typeof executionRecordId !== 'string' || !executionRecordId.trim()) return Promise.reject(new Error('Invalid executionRecordId'));
+    return ipcRenderer.invoke('execution:cancelOllamaStep', executionRecordId);
+  },
+  executionGetStepContextPreview: (stepId) => {
+    if (typeof stepId !== 'string' || !stepId.trim()) return Promise.reject(new Error('Invalid stepId'));
+    return ipcRenderer.invoke('execution:getStepContextPreview', stepId);
   }
 };
 

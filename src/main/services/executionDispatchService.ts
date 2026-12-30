@@ -763,6 +763,139 @@ export class ExecutionDispatchService {
     return res.rows.map(r => this.mapRowToEvidence(r));
   }
 
+  /**
+   * Retrieves a single execution record by ID.
+   */
+  public async getExecutionRecordById(executionRecordId: string): Promise<StepExecutionRecord | null> {
+    await this.db.initialize();
+    const res = await this.db.query<any>(
+      'SELECT * FROM step_execution_records WHERE id = $1;',
+      [executionRecordId]
+    );
+    return res.rows.length > 0 ? this.mapRowToExecutionRecord(res.rows[0]) : null;
+  }
+
+  /**
+   * Retrieves all retry authorizations for a workflow step, newest first.
+   */
+  public async getRetryAuthorizationsForStep(
+    workflowRunId: string,
+    workflowStepId: string
+  ): Promise<StepRetryAuthorization[]> {
+    await this.db.initialize();
+    const res = await this.db.query<any>(
+      `SELECT * FROM step_retry_authorizations
+       WHERE workflow_run_id = $1 AND workflow_step_id = $2
+       ORDER BY created_at DESC;`,
+      [workflowRunId, workflowStepId]
+    );
+    return res.rows.map(r => this.mapRowToRetryAuth(r));
+  }
+
+  /**
+   * Retrieves all execution artifacts bound to a workflow step.
+   */
+  public async getArtifactsForStep(
+    workflowRunId: string,
+    workflowStepId: string
+  ): Promise<ExecutionArtifact[]> {
+    await this.db.initialize();
+    const res = await this.db.query<any>(
+      `SELECT * FROM execution_artifacts
+       WHERE workflow_run_id = $1 AND workflow_step_id = $2
+       ORDER BY created_at ASC;`,
+      [workflowRunId, workflowStepId]
+    );
+    return res.rows.map(r => ({
+      id: r.id,
+      projectId: r.project_id,
+      workflowRunId: r.workflow_run_id,
+      workflowStepId: r.workflow_step_id,
+      executionRecordId: r.execution_record_id,
+      artifactId: r.artifact_id,
+      createdAt: r.created_at
+    }));
+  }
+
+  /**
+   * Performs objective syntactic and structural validation on an imported assistant response.
+   * Never treats an LLM's self-attestation as factual truth.
+   */
+  public validateImportedResponse(
+    rawContent: string,
+    options?: { expectedOutput?: string | null; requireJson?: boolean }
+  ): {
+    validationPassed: boolean;
+    details: {
+      nonEmpty: boolean;
+      characterLength: number;
+      sha256: string;
+      jsonBlockChecked: boolean;
+      jsonValid: boolean | null;
+      issues: string[];
+      checkedAt: string;
+      note: string;
+    };
+  } {
+    const trimmed = (rawContent || '').trim();
+    const issues: string[] = [];
+    const nonEmpty = trimmed.length > 0;
+    if (!nonEmpty) {
+      issues.push('Response content is empty.');
+    }
+
+    if (trimmed.length > 500_000) {
+      issues.push('Response exceeds maximum supported size (500,000 characters).');
+    }
+
+    let jsonBlockChecked = false;
+    let jsonValid: boolean | null = null;
+    const jsonMatch = trimmed.match(/```json\s*([\s\S]*?)\s*```/);
+    if (jsonMatch) {
+      jsonBlockChecked = true;
+      try {
+        JSON.parse(jsonMatch[1]);
+        jsonValid = true;
+      } catch {
+        jsonValid = false;
+        issues.push('Embedded ```json code block failed JSON syntax parsing.');
+      }
+    } else if (options?.requireJson) {
+      jsonBlockChecked = true;
+      try {
+        JSON.parse(trimmed);
+        jsonValid = true;
+      } catch {
+        jsonValid = false;
+        issues.push('Expected valid JSON output, but response is not valid JSON.');
+      }
+    }
+
+    const sha256 = crypto.createHash('sha256').update(rawContent || '', 'utf8').digest('hex');
+
+    return {
+      validationPassed: issues.length === 0,
+      details: {
+        nonEmpty,
+        characterLength: trimmed.length,
+        sha256,
+        jsonBlockChecked,
+        jsonValid,
+        issues,
+        checkedAt: new Date().toISOString(),
+        note: 'Objective syntactic check only; factual accuracy requires independent verification or human review.'
+      }
+    };
+  }
+
+  /**
+   * Computes canonical SHA-256 hash for arbitrary content strings or JSON-serializable payloads.
+   */
+  public computeContentHash(content: string | Record<string, unknown>): string {
+    const serialized = typeof content === 'string' ? content : JSON.stringify(content);
+    return crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
+  }
+
   public mapRowToExecutionRecord(r: any): StepExecutionRecord {
     return {
       id: r.id,

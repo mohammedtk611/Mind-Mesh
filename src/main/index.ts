@@ -37,6 +37,10 @@ import { PredictiveRiskService } from './services/predictiveRiskService';
 import { IntelligenceCenterService } from './services/intelligenceCenterService';
 import { PromptPlanningService } from './services/promptPlanningService';
 import { ExecutionCompilationService } from './services/executionCompilationService';
+import { ExecutionDispatchService } from './services/executionDispatchService';
+import { ProjectPurgeService } from './services/projectPurgeService';
+import { ProviderAdapterRegistry } from './adapters/providerAdapter';
+import { OllamaAdapter } from './adapters/ollamaAdapter';
 import {
 } from '../shared/types';
 import { PROVIDERS } from '../shared/constants';
@@ -81,6 +85,10 @@ let predictiveRiskService: PredictiveRiskService | null = null;
 let intelCenterService: IntelligenceCenterService | null = null;
 let promptPlanningService: PromptPlanningService | null = null;
 let executionCompilationService: ExecutionCompilationService | null = null;
+let executionDispatchService: ExecutionDispatchService | null = null;
+let projectPurgeService: ProjectPurgeService | null = null;
+let providerAdapterRegistry: ProviderAdapterRegistry | null = null;
+let ollamaAdapter: OllamaAdapter | null = null;
 
 let isDbConnected = false;
 let dbHealthInfo: SqliteHealthStatus | null = null;
@@ -108,12 +116,26 @@ async function initDatabase(): Promise<void> {
     searchService = new SearchService(sqliteDb);
     crossProjectKnowledgeService = new CrossProjectKnowledgeService(sqliteDb, eventService);
     retrievalService = new RetrievalService(sqliteDb, crossProjectKnowledgeService);
-    workflowService = new WorkflowService(sqliteDb, eventService, docService, retrievalService);
+    executionDispatchService = new ExecutionDispatchService(sqliteDb);
+    projectPurgeService = new ProjectPurgeService(sqliteDb);
+    providerService = new ProviderInteractionService(sqliteDb, eventService, docService);
+    providerAdapterRegistry = new ProviderAdapterRegistry();
+    ollamaAdapter = new OllamaAdapter();
+    providerAdapterRegistry.register(ollamaAdapter);
+    workflowService = new WorkflowService(
+      sqliteDb,
+      eventService,
+      docService,
+      retrievalService,
+      contextService,
+      executionDispatchService,
+      providerService,
+      providerAdapterRegistry
+    );
     // Stage E.2: Startup crash recovery for active workflow runs
     await workflowService.reconcileOrphanedRuns().catch((err) => {
       console.error('[Workflow Engine] Error during startup crash recovery:', err);
     });
-    providerService = new ProviderInteractionService(sqliteDb, eventService, docService);
     reviewService = new ReviewService(sqliteDb, eventService, docService);
     conflictService = new ConflictService(sqliteDb, eventService, docService);
 
@@ -281,7 +303,7 @@ function createWindow(): void {
   // Automated smoke-test verification if launched in CI/test mode
   if (process.argv.includes('--smoke-test')) {
     console.log('[Smoke Test] Initializing automated desktop shell verification...');
-    setTimeout(async () => {
+    const smokeTimer = setTimeout(async () => {
       try {
         if (!store || !paneManager || !mainWindow) {
           throw new Error('Core managers failed to initialize');
@@ -304,10 +326,33 @@ function createWindow(): void {
         console.log('[Smoke Test] Verified WebContentsView native attachment and bounds update');
 
         console.log('[Smoke Test PASSED] Desktop shell and native managers fully operational.');
-        app.exit(0);
+
+        // Proper ordered cleanup so Node/Electron event loop exits cleanly with code 0
+        clearTimeout(smokeTimer);
+        paneManager.cleanup();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.destroy();
+          mainWindow = null;
+        }
+        if (sqliteDb) {
+          await sqliteDb.close();
+        }
+        app.quit();
       } catch (err) {
         console.error('[Smoke Test FAILED]', err);
-        app.exit(1);
+        clearTimeout(smokeTimer);
+        try {
+          paneManager?.cleanup();
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.destroy();
+            mainWindow = null;
+          }
+          if (sqliteDb) {
+            await sqliteDb.close();
+          }
+        } catch (_) {}
+        process.exitCode = 1;
+        app.quit();
       }
     }, 1200);
   }
@@ -441,6 +486,7 @@ function registerIpcHandlers(): void {
     if (isDbConnected && projectService) {
       try {
         await projectService.createProject({
+          id: localProj?.id,
           name,
           description,
           goal,
@@ -448,7 +494,7 @@ function registerIpcHandlers(): void {
           paneLayout: localProj?.paneLayout || 'single'
         });
       } catch (dbErr) {
-        console.warn('[Projects IPC] Failed to mirror create to PostgreSQL:', dbErr);
+        console.warn('[Projects IPC] Failed to mirror create to SQLite:', dbErr);
       }
     }
 
@@ -465,7 +511,7 @@ function registerIpcHandlers(): void {
       try {
         await projectService.updateProject(id, { name });
       } catch (dbErr) {
-        console.warn('[Projects IPC] Failed to mirror rename to PostgreSQL:', dbErr);
+        console.warn('[Projects IPC] Failed to mirror rename to SQLite:', dbErr);
       }
     }
     return localUpdated;
@@ -473,16 +519,15 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('projects:delete', async (_event, id: string) => {
     if (typeof id !== 'string') throw new Error('Invalid project id');
-    const deleted = store?.deleteProject(id) || false;
 
+    // Check SQLite first so purge-protected projects are NEVER removed from local store
     if (isDbConnected && projectService) {
-      try {
-        await projectService.deleteProject(id);
-      } catch (dbErr) {
-        console.warn('[Projects IPC] Failed to mirror delete to PostgreSQL:', dbErr);
-      }
+      const dbDeleted = await projectService.deleteProject(id);
+      const localDeleted = store?.deleteProject(id) || false;
+      return dbDeleted || localDeleted;
     }
-    return deleted;
+
+    return store?.deleteProject(id) || false;
   });
 
   ipcMain.handle('projects:setActive', async (_event, id: string) => {
@@ -1537,6 +1582,172 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('activity:clear', async () => {
     store?.clearActivities();
+  });
+
+  // =========================================================================
+  // Stage E.3.1 Execution Dispatch, Evidence & Purge Governance IPC Handlers
+  // =========================================================================
+  ipcMain.handle('execution:prepareStepDispatch', async (_event, stepId: string, options?: any) => {
+    if (!workflowService) throw new Error('Workflow service unavailable');
+    if (typeof stepId !== 'string' || !stepId.trim()) throw new Error('Invalid stepId');
+    return await workflowService.prepareStepDispatch(stepId.trim(), options);
+  });
+
+  ipcMain.handle('execution:transitionState', async (_event, executionRecordId: string, targetState: any, options?: any) => {
+    if (!executionDispatchService) throw new Error('Execution dispatch service unavailable');
+    if (typeof executionRecordId !== 'string' || !executionRecordId.trim()) throw new Error('Invalid executionRecordId');
+    return await executionDispatchService.transitionExecutionState(executionRecordId.trim(), targetState, options);
+  });
+
+  ipcMain.handle('execution:getStepRecords', async (_event, workflowRunId: string, workflowStepId: string) => {
+    if (!executionDispatchService) throw new Error('Execution dispatch service unavailable');
+    const [records, evidence, retryAuthorizations, artifacts] = await Promise.all([
+      executionDispatchService.getExecutionRecordsForStep(workflowRunId, workflowStepId),
+      executionDispatchService.getEvidenceForStep(workflowRunId, workflowStepId),
+      executionDispatchService.getRetryAuthorizationsForStep(workflowRunId, workflowStepId),
+      executionDispatchService.getArtifactsForStep(workflowRunId, workflowStepId)
+    ]);
+    return { records, evidence, retryAuthorizations, artifacts };
+  });
+
+  ipcMain.handle('execution:importStepResponse', async (_event, data: any) => {
+    if (!providerService || !workflowService) throw new Error('Provider or workflow service unavailable');
+    if (!data || !data.projectId || !data.workflowRunId || !data.workflowStepId || !data.rawContent) {
+      throw new Error('Missing required fields for step response import');
+    }
+    const response = await providerService.captureResponse({
+      projectId: data.projectId,
+      taskId: data.taskId,
+      workflowRunId: data.workflowRunId,
+      workflowStepId: data.workflowStepId,
+      provider: data.provider,
+      assistantId: data.assistantId,
+      captureMethod: data.captureMethod || 'user_import',
+      rawContent: data.rawContent
+    });
+
+    const advanceResult = await workflowService.advanceStepWithResponse({
+      runId: data.workflowRunId,
+      stepId: data.workflowStepId,
+      responseId: response.id,
+      responseContent: response.rawContent,
+      captureMethod: data.captureMethod || 'user_import',
+      autoComplete: data.autoComplete !== false
+    });
+
+    return {
+      response,
+      ...advanceResult
+    };
+  });
+
+  ipcMain.handle('execution:completeStep', async (_event, stepId: string, output?: Record<string, unknown>) => {
+    if (!workflowService) throw new Error('Workflow service unavailable');
+    if (typeof stepId !== 'string' || !stepId.trim()) throw new Error('Invalid stepId');
+    return await workflowService.completeStep(stepId.trim(), output);
+  });
+
+  ipcMain.handle('execution:failStep', async (_event, stepId: string, errorMessage: string, options?: any) => {
+    if (!workflowService || !executionDispatchService) throw new Error('Workflow service unavailable');
+    if (typeof stepId !== 'string' || !stepId.trim()) throw new Error('Invalid stepId');
+
+    if (options?.executionRecordId) {
+      await executionDispatchService.transitionExecutionState(options.executionRecordId, 'failed', {
+        reason: errorMessage,
+        isOutcomeUncertain: Boolean(options.isOutcomeUncertain)
+      });
+    }
+    return await workflowService.failStep(stepId.trim(), errorMessage, { autoRetry: Boolean(options?.autoRetry) });
+  });
+
+  ipcMain.handle('execution:createRetryAuthorization', async (_event, params: any) => {
+    if (!executionDispatchService) throw new Error('Execution dispatch service unavailable');
+    return await executionDispatchService.createRetryAuthorization(params);
+  });
+
+  ipcMain.handle('execution:revokeRetryAuthorization', async (_event, authorizationId: string, revokedBy: string) => {
+    if (!executionDispatchService) throw new Error('Execution dispatch service unavailable');
+    return await executionDispatchService.revokeRetryAuthorization(authorizationId, revokedBy || 'local_desktop_user');
+  });
+
+  ipcMain.handle('execution:bindArtifact', async (_event, params: any) => {
+    if (!executionDispatchService) throw new Error('Execution dispatch service unavailable');
+    return await executionDispatchService.bindArtifact(params);
+  });
+
+  // Authorized Project Purge IPC Handlers
+  ipcMain.handle('purge:requestAuthorization', async (_event, params: { projectId: string; requestedBy: string; reason: string; expiresInMs?: number }) => {
+    if (!projectPurgeService) throw new Error('Project purge service unavailable');
+    return await projectPurgeService.requestPurgeAuthorization(params);
+  });
+
+  ipcMain.handle('purge:execute', async (_event, projectId: string, rawToken: string, operator?: string) => {
+    if (!projectPurgeService) throw new Error('Project purge service unavailable');
+    const result = await projectPurgeService.executePurge(projectId, rawToken, operator || 'local_desktop_user');
+    if (result.success) {
+      try {
+        store?.deleteProject(projectId);
+      } catch (_) {
+        // Ignore local store deletion error if it was the last project
+      }
+      if (docService) {
+        await docService.queueRevision(projectId).catch(() => {});
+      }
+    }
+    return result;
+  });
+
+  ipcMain.handle('purge:revokeAuthorization', async (_event, authorizationId: string, revokedBy?: string) => {
+    if (!projectPurgeService) throw new Error('Project purge service unavailable');
+    return await projectPurgeService.revokePurgeAuthorization(authorizationId, revokedBy || 'local_desktop_user');
+  });
+
+  // =========================================================================
+  // Prompt 2: Real Local Ollama Adapter & Step Context Preview IPC Handlers
+  // =========================================================================
+  ipcMain.handle('provider:checkOllamaHealth', async (_event, endpoint?: string) => {
+    const target = endpoint ? new OllamaAdapter({ baseUrl: endpoint }) : ollamaAdapter || new OllamaAdapter();
+    return await target.checkHealth();
+  });
+
+  ipcMain.handle('provider:listOllamaModels', async (_event, endpoint?: string) => {
+    const target = endpoint ? new OllamaAdapter({ baseUrl: endpoint }) : ollamaAdapter || new OllamaAdapter();
+    return await target.listModels();
+  });
+
+  ipcMain.handle('provider:getOllamaConfig', async () => {
+    if (!ollamaAdapter) ollamaAdapter = new OllamaAdapter();
+    return {
+      baseUrl: ollamaAdapter.getBaseUrl(),
+      defaultTimeoutMs: ollamaAdapter.getDefaultTimeoutMs()
+    };
+  });
+
+  ipcMain.handle('provider:setOllamaConfig', async (_event, config: { baseUrl?: string; defaultTimeoutMs?: number }) => {
+    if (!ollamaAdapter) ollamaAdapter = new OllamaAdapter();
+    ollamaAdapter.configure(config || {});
+    return {
+      baseUrl: ollamaAdapter.getBaseUrl(),
+      defaultTimeoutMs: ollamaAdapter.getDefaultTimeoutMs()
+    };
+  });
+
+  ipcMain.handle('execution:executeOllamaStep', async (_event, stepId: string, options: any) => {
+    if (!workflowService) throw new Error('Workflow service unavailable');
+    if (typeof stepId !== 'string' || !stepId.trim()) throw new Error('Invalid stepId');
+    return await workflowService.executeStepWithOllama(stepId.trim(), options || {});
+  });
+
+  ipcMain.handle('execution:cancelOllamaStep', async (_event, executionRecordId: string) => {
+    if (!workflowService) throw new Error('Workflow service unavailable');
+    if (typeof executionRecordId !== 'string' || !executionRecordId.trim()) throw new Error('Invalid executionRecordId');
+    return workflowService.cancelOllamaExecution(executionRecordId.trim());
+  });
+
+  ipcMain.handle('execution:getStepContextPreview', async (_event, stepId: string) => {
+    if (!workflowService) throw new Error('Workflow service unavailable');
+    if (typeof stepId !== 'string' || !stepId.trim()) throw new Error('Invalid stepId');
+    return await workflowService.getStepContextPreview(stepId.trim());
   });
 
   // =========================================================================

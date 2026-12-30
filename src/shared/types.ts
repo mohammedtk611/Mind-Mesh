@@ -185,6 +185,7 @@ export interface Artifact {
 export type ActorCategory =
   | 'user_action'
   | 'application_action'
+  | 'workflow_execution'
   | 'llm_claim'
   | 'llm_proposal'
   | 'approved_decision'
@@ -693,7 +694,57 @@ export interface ProviderCapability {
   canManualImport: boolean;
   canAutoSubmit: boolean;
   canAutoCapture: boolean;
+  canDiscoverModels?: boolean;
+  executionModeLabel?: string;
   externalFallback: boolean;
+}
+
+export interface ProviderModelInfoDto {
+  name: string;
+  sizeBytes?: number;
+  modifiedAt?: string;
+  digest?: string;
+  family?: string;
+  parameterSize?: string;
+  quantizationLevel?: string;
+}
+
+export interface ProviderHealthDto {
+  providerId: ProviderId;
+  endpoint: string;
+  available: boolean;
+  latencyMs?: number;
+  version?: string;
+  modelCount?: number;
+  error?: string;
+  errorCode?: string;
+  checkedAt: string;
+}
+
+export interface OllamaConfigDto {
+  baseUrl: string;
+  defaultTimeoutMs: number;
+}
+
+export interface StepContextPreviewDto {
+  stepId: string;
+  workflowRunId: string;
+  projectId: string;
+  contextSnapshotId?: string | null;
+  contextContentHash?: string | null;
+  includedItems: ContextRetrievalItem[];
+  upstreamOutputs: Array<{
+    stepId: string;
+    title: string;
+    provider: string;
+    captureMethod: string;
+    verificationStatus: string;
+    excerpt: string;
+  }>;
+  totalTokenEstimate: number;
+  maxTokenBudget: number;
+  excludedRecordsCount: number;
+  compiledPromptPreview: string;
 }
 
 export interface MindMeshApi {
@@ -1355,6 +1406,7 @@ export interface MindMeshApi {
   // Prompt-Driven Planning & Task Decomposition (Stage D)
   // ============================================
   planningGeneratePlan: (projectId: string, prompt: string, preferences?: PlanningPreferences) => Promise<PlanningIpcResult<ExecutionPlanProposal>>;
+  planningListPlans: (projectId: string) => Promise<PlanningIpcResult<ExecutionPlanProposal[]>>;
   planningGetPlan: (planId: string, projectId: string) => Promise<PlanningIpcResult<ExecutionPlanProposal | null>>;
   planningUpdatePlanDraft: (planId: string, projectId: string, changes: EditablePlanChanges, expectedVersion: number) => Promise<PlanningIpcResult<ExecutionPlanProposal>>;
   planningCreateRevisionDraft: (planId: string, projectId: string, expectedVersion: number) => Promise<PlanningIpcResult<ExecutionPlanProposal>>;
@@ -1364,6 +1416,135 @@ export interface MindMeshApi {
   planningListPlanSnapshots: (planId: string, projectId: string) => Promise<PlanningIpcResult<ExecutionPlanSnapshot[]>>;
   planningDeletePlanDraft: (planId: string, projectId: string) => Promise<PlanningIpcResult<boolean>>;
   planningCompileApprovedPlan: (planId: string, projectId: string, options?: PlanCompilationOptions) => Promise<PlanningIpcResult<PlanCompilationResult>>;
+
+  // ============================================
+  // Stage E.3.1: Execution Dispatch, Evidence & Authorized Purge
+  // ============================================
+  executionPrepareStepDispatch: (
+    stepId: string,
+    options?: {
+      operator?: string;
+      retryAuthorizationId?: string | null;
+      providerOverride?: ProviderId;
+      modelIdOverride?: string;
+    }
+  ) => Promise<{
+    step: WorkflowStep;
+    run: WorkflowRun;
+    executionRecord: StepExecutionRecord;
+    contextSnapshotId: string;
+    compiledPrompt: string;
+  }>;
+  executionTransitionState: (
+    executionRecordId: string,
+    targetState: ExecutionState,
+    options?: { reason?: string; isOutcomeUncertain?: boolean }
+  ) => Promise<StepExecutionRecord>;
+  executionGetStepRecords: (
+    workflowRunId: string,
+    workflowStepId: string
+  ) => Promise<{
+    records: StepExecutionRecord[];
+    evidence: ExecutionEvidenceRecord[];
+    retryAuthorizations: StepRetryAuthorization[];
+    artifacts: ExecutionArtifact[];
+  }>;
+  executionImportStepResponse: (data: {
+    projectId: string;
+    taskId?: string;
+    workflowRunId: string;
+    workflowStepId: string;
+    provider: ProviderId;
+    assistantId?: string;
+    captureMethod?: CaptureMethod;
+    rawContent: string;
+    autoComplete?: boolean;
+  }) => Promise<{
+    response: AssistantResponse;
+    run: WorkflowRun;
+    nextStep: WorkflowStep | null;
+    awaitingReview?: boolean;
+    executionRecord?: StepExecutionRecord | null;
+    evidenceRecord?: ExecutionEvidenceRecord | null;
+    validationPassed?: boolean;
+  }>;
+  executionCompleteStep: (stepId: string, output?: Record<string, unknown>) => Promise<{
+    step: WorkflowStep;
+    newlyReadyStepIds: string[];
+    claimedSteps: WorkflowStep[];
+    workflowStatus: WorkflowRunStatus;
+  }>;
+  executionFailStep: (
+    stepId: string,
+    errorMessage: string,
+    options?: { autoRetry?: boolean; executionRecordId?: string; isOutcomeUncertain?: boolean }
+  ) => Promise<{
+    step: WorkflowStep;
+    retried: boolean;
+    cascadedSkippedStepIds: string[];
+    workflowStatus: WorkflowRunStatus;
+  }>;
+  executionCreateRetryAuthorization: (params: {
+    projectId: string;
+    workflowRunId: string;
+    workflowStepId: string;
+    priorExecutionRecordId: string;
+    authorizedBy: string;
+    acknowledgeUncertainty: boolean;
+    riskAcceptanceRationale: string;
+    expiresInMs?: number;
+  }) => Promise<StepRetryAuthorization>;
+  executionRevokeRetryAuthorization: (authorizationId: string, revokedBy: string) => Promise<StepRetryAuthorization>;
+  executionBindArtifact: (params: {
+    projectId: string;
+    workflowRunId: string;
+    workflowStepId: string;
+    executionRecordId: string;
+    artifactId: string;
+  }) => Promise<ExecutionArtifact>;
+  purgeRequestAuthorization: (params: {
+    projectId: string;
+    requestedBy: string;
+    reason: string;
+    expiresInMs?: number;
+  }) => Promise<{ authorization: ProjectPurgeAuthorization; rawToken: string }>;
+  purgeExecute: (projectId: string, rawToken: string, operator?: string) => Promise<{
+    success: boolean;
+    projectId: string;
+    authorizationId: string;
+    purgedAt: string;
+    deletedEntityCounts: Record<string, number>;
+  }>;
+  purgeRevokeAuthorization: (authorizationId: string, revokedBy?: string) => Promise<ProjectPurgeAuthorization>;
+
+  // ============================================
+  // Prompt 2: Real Local Provider Adapter (Ollama) & Step Context Preview
+  // ============================================
+  providerCheckOllamaHealth: (endpoint?: string) => Promise<ProviderHealthDto>;
+  providerListOllamaModels: (endpoint?: string) => Promise<ProviderModelInfoDto[]>;
+  providerGetOllamaConfig: () => Promise<OllamaConfigDto>;
+  providerSetOllamaConfig: (config: Partial<OllamaConfigDto>) => Promise<OllamaConfigDto>;
+  executionExecuteOllamaStep: (
+    stepId: string,
+    options: {
+      modelId: string;
+      timeoutMs?: number;
+      retryAuthorizationId?: string | null;
+      autoComplete?: boolean;
+      operator?: string;
+    }
+  ) => Promise<{
+    response: AssistantResponse;
+    run: WorkflowRun;
+    step: WorkflowStep;
+    executionRecord: StepExecutionRecord;
+    evidenceRecord: ExecutionEvidenceRecord;
+    validationPassed: boolean;
+    awaitingReview: boolean;
+    durationMs: number;
+  }>;
+  executionCancelOllamaStep: (executionRecordId: string) => Promise<{ cancelled: boolean }>;
+  executionGetStepContextPreview: (stepId: string) => Promise<StepContextPreviewDto>;
 }
 
 // ==========================================

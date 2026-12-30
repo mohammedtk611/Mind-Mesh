@@ -5,10 +5,14 @@ import { FolderPlus, Edit3 } from 'lucide-react';
 export const ProjectModal: React.FC = () => {
   const { projectModal, closeProjectModal, createProject, renameProject } = useApp();
   const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [goal, setGoal] = useState('');
 
   useEffect(() => {
     if (projectModal?.isOpen) {
       setName(projectModal.initialName || '');
+      setDescription('');
+      setGoal('');
     }
   }, [projectModal]);
 
@@ -20,7 +24,7 @@ export const ProjectModal: React.FC = () => {
     if (!trimmed) return;
 
     if (projectModal.mode === 'create') {
-      createProject(trimmed);
+      createProject(trimmed, description.trim() || undefined, goal.trim() || undefined);
     } else if (projectModal.mode === 'rename' && projectModal.projectId) {
       renameProject(projectModal.projectId, trimmed);
     }
@@ -48,12 +52,12 @@ export const ProjectModal: React.FC = () => {
           </div>
           <p>
             {projectModal.mode === 'create'
-              ? 'Enter a name for your new workspace project.'
+              ? 'Define your workspace project name and optional goal to ground AI planning and context.'
               : 'Enter a new name for this project.'}
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <input
             className="modal-input"
             type="text"
@@ -63,6 +67,28 @@ export const ProjectModal: React.FC = () => {
             autoFocus
             maxLength={60}
           />
+
+          {projectModal.mode === 'create' && (
+            <>
+              <input
+                className="modal-input"
+                type="text"
+                value={goal}
+                onChange={(e) => setGoal(e.target.value)}
+                placeholder="Project goal (optional — grounds context retrieval)..."
+                maxLength={200}
+              />
+              <textarea
+                className="modal-input"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Brief description (optional)..."
+                rows={2}
+                maxLength={400}
+                style={{ resize: 'vertical' }}
+              />
+            </>
+          )}
 
           <div className="modal-actions">
             <button type="button" className="btn-secondary" onClick={closeProjectModal}>
