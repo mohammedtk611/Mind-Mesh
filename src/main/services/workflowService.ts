@@ -239,25 +239,29 @@ export class WorkflowService {
       return startResult.run;
     }
 
-    // Prepare context for first step (legacy template workflows)
+    // Prepare context for root step(s) (legacy template workflows).
+    // For independent comparison, unlock all dependency-free root steps simultaneously with identical isolated context.
     const stepsRes = await this.db.query('SELECT * FROM workflow_steps WHERE workflow_run_id = $1 ORDER BY step_index ASC;', [runId]);
     const steps = stepsRes.rows.map(r => this.mapRowToStep(r));
-    const firstStep = steps[0];
+    const rootSteps =
+      run.templateType === 'independent_comparison'
+        ? steps.filter(s => (s.dependsOnStepIds || []).length === 0)
+        : steps[0]
+        ? [steps[0]]
+        : [];
 
-    let promptText = '';
-    let pkgJson: Record<string, unknown> = {};
-
-    if (firstStep) {
+    if (rootSteps.length > 0) {
       const retrieval = await this.retrievalService.retrieveContext(run.projectId, run.taskId || undefined, 3000);
-      promptText = retrieval.compiledPrompt;
-      pkgJson = retrieval as unknown as Record<string, unknown>;
-
-      await this.db.query(`
-        UPDATE workflow_steps
-        SET status = 'awaiting_input', prompt_prepared = $1, context_package = $2, started_at = $3
-        WHERE id = $4;
-      `, [promptText, JSON.stringify(pkgJson), new Date().toISOString(), firstStep.id]);
+      const startedAt = new Date().toISOString();
+      for (const rootStep of rootSteps) {
+        await this.db.query(`
+          UPDATE workflow_steps
+          SET status = 'awaiting_input', prompt_prepared = $1, context_package = $2, started_at = $3
+          WHERE id = $4;
+        `, [retrieval.compiledPrompt, JSON.stringify(retrieval), startedAt, rootStep.id]);
+      }
     }
+    const firstStep = rootSteps[0];
 
     const now = new Date().toISOString();
     await this.db.query(`
@@ -281,6 +285,50 @@ export class WorkflowService {
   }
 
   /**
+   * Resolves transitive upstream dependency step IDs for a step within the SAME workflow run.
+   * Ensures independent comparison branches NEVER leak outputs to one another while synthesis,
+   * critique, revision, and specialist steps receive all required ancestor outputs.
+   */
+  private async getUpstreamAncestorStepIds(runId: string, step: WorkflowStep): Promise<string[]> {
+    const allStepsRes = await this.db.query<any>(
+      'SELECT id, depends_on_step_ids FROM workflow_steps WHERE workflow_run_id = $1;',
+      [runId]
+    );
+    const depEdgesRes = await this.db.query<any>(
+      'SELECT step_id, depends_on_step_id FROM workflow_step_dependencies WHERE workflow_run_id = $1;',
+      [runId]
+    );
+
+    const depMap = new Map<string, Set<string>>();
+    for (const row of allStepsRes.rows) {
+      const rawDeps: string[] =
+        typeof row.depends_on_step_ids === 'string'
+          ? JSON.parse(row.depends_on_step_ids || '[]')
+          : row.depends_on_step_ids || [];
+      depMap.set(row.id, new Set(rawDeps));
+    }
+    for (const edge of depEdgesRes.rows) {
+      if (!depMap.has(edge.step_id)) depMap.set(edge.step_id, new Set());
+      depMap.get(edge.step_id)!.add(edge.depends_on_step_id);
+    }
+
+    const visited = new Set<string>();
+    const queue: string[] = [...(depMap.get(step.id) || [])];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (curr === step.id || visited.has(curr)) continue;
+      visited.add(curr);
+      const parents = depMap.get(curr);
+      if (parents) {
+        for (const p of parents) {
+          if (!visited.has(p)) queue.push(p);
+        }
+      }
+    }
+    return Array.from(visited);
+  }
+
+  /**
    * Builds a transparent preview of the exact project context and upstream step outputs
    * that will be (or were) supplied to a workflow step's prompt.
    */
@@ -301,26 +349,31 @@ export class WorkflowService {
 
     const retrieval = await this.retrievalService.retrieveContext(run.projectId, run.taskId || undefined, 3000);
 
-    // Fetch upstream step outputs within the SAME project & workflow run (preferring completed upstream dependencies)
-    const upstreamRowsRes = await this.db.query<any>(
-      `SELECT ar.workflow_step_id, ws.title, ws.name, ar.provider, ar.capture_method, ar.verification_status, ar.raw_content
-       FROM assistant_responses ar
-       JOIN workflow_steps ws ON ws.id = ar.workflow_step_id
-       WHERE ar.workflow_run_id = $1
-         AND ar.project_id = $2
-         AND ar.workflow_step_id != $3
-       ORDER BY ar.created_at ASC;`,
-      [run.id, run.projectId, step.id]
-    );
+    // Strictly restrict upstream outputs to transitive dependencies (never leak independent sibling branches!)
+    const ancestorIds = await this.getUpstreamAncestorStepIds(run.id, step);
+    let upstreamOutputs: import('../../shared/types').StepContextPreviewDto['upstreamOutputs'] = [];
+    if (ancestorIds.length > 0) {
+      const placeholders = ancestorIds.map((_, i) => `$${i + 3}`).join(', ');
+      const upstreamRowsRes = await this.db.query<any>(
+        `SELECT ar.workflow_step_id, ws.title, ws.name, ar.provider, ar.capture_method, ar.verification_status, ar.raw_content
+         FROM assistant_responses ar
+         JOIN workflow_steps ws ON ws.id = ar.workflow_step_id
+         WHERE ar.workflow_run_id = $1
+           AND ar.project_id = $2
+           AND ar.workflow_step_id IN (${placeholders})
+         ORDER BY ar.created_at ASC;`,
+        [run.id, run.projectId, ...ancestorIds]
+      );
 
-    const upstreamOutputs = upstreamRowsRes.rows.map((row: any) => ({
-      stepId: row.workflow_step_id,
-      title: row.title || row.name || row.workflow_step_id,
-      provider: row.provider,
-      captureMethod: row.capture_method,
-      verificationStatus: row.verification_status,
-      excerpt: String(row.raw_content || '').slice(0, 600)
-    }));
+      upstreamOutputs = upstreamRowsRes.rows.map((row: any) => ({
+        stepId: row.workflow_step_id,
+        title: row.title || row.name || row.workflow_step_id,
+        provider: row.provider,
+        captureMethod: row.capture_method,
+        verificationStatus: row.verification_status,
+        excerpt: String(row.raw_content || '').slice(0, 600)
+      }));
+    }
 
     const existingPkg = (step.contextPackage || {}) as Record<string, any>;
     const promptLines: string[] = [retrieval.compiledPrompt];
@@ -444,18 +497,24 @@ export class WorkflowService {
       );
       const contextContentHash = this.dispatchService.computeContentHash(structuredContext as unknown as Record<string, unknown>);
 
-      // 2. Retrieve ranked project context + upstream outputs within same run & project
+      // 2. Retrieve ranked project context + ONLY transitive dependency outputs (no sibling leakage!)
       const retrieval = await this.retrievalService.retrieveContext(run.projectId, run.taskId || undefined, 3000);
-      const priorResponsesRes = await this.db.query<any>(
-        `SELECT ar.workflow_step_id, ws.title, ws.name, ar.provider, ar.verification_status, ar.raw_content
-         FROM assistant_responses ar
-         JOIN workflow_steps ws ON ws.id = ar.workflow_step_id
-         WHERE ar.workflow_run_id = $1
-           AND ar.project_id = $2
-           AND ar.workflow_step_id != $3
-         ORDER BY ar.created_at ASC;`,
-        [run.id, run.projectId, step.id]
-      );
+      const ancestorIds = await this.getUpstreamAncestorStepIds(run.id, step);
+      let priorResponsesRows: any[] = [];
+      if (ancestorIds.length > 0) {
+        const placeholders = ancestorIds.map((_, i) => `$${i + 3}`).join(', ');
+        const priorResponsesRes = await this.db.query<any>(
+          `SELECT ar.workflow_step_id, ws.title, ws.name, ar.provider, ar.verification_status, ar.raw_content
+           FROM assistant_responses ar
+           JOIN workflow_steps ws ON ws.id = ar.workflow_step_id
+           WHERE ar.workflow_run_id = $1
+             AND ar.project_id = $2
+             AND ar.workflow_step_id IN (${placeholders})
+           ORDER BY ar.created_at ASC;`,
+          [run.id, run.projectId, ...ancestorIds]
+        );
+        priorResponsesRows = priorResponsesRes.rows;
+      }
 
       const taskProposal = (step.contextPackage as any)?.taskProposal;
       const promptLines: string[] = [
@@ -472,14 +531,23 @@ export class WorkflowService {
           promptLines.push(`- ${c}`);
         }
       }
-      if (priorResponsesRes.rows.length > 0) {
-        promptLines.push('', '## Outputs from Prior Workflow Steps (Unverified unless explicitly confirmed):');
-        for (const pr of priorResponsesRes.rows) {
+      if (priorResponsesRows.length > 0) {
+        promptLines.push('', '## Outputs from Required Upstream Steps (Unverified unless explicitly confirmed):');
+        for (const pr of priorResponsesRows) {
           const label = pr.title || pr.name || pr.workflow_step_id;
-          promptLines.push(`### ${label} (${pr.provider}, ${pr.verification_status})`);
+          promptLines.push(`### ${label} (Provider: ${pr.provider}, Status: ${pr.verification_status})`);
           promptLines.push(String(pr.raw_content || '').slice(0, 4000));
           promptLines.push('');
         }
+      }
+      if (step.stepType === 'comparison' && priorResponsesRows.length >= 2) {
+        promptLines.push(
+          '',
+          '## Synthesis & Conflict-Preservation Requirements:',
+          '1. Explicitly attribute every claim to its originating provider.',
+          '2. Preserve disagreements, trade-offs, and conflicting claims — do NOT silently erase conflicts.',
+          '3. Highlight areas requiring human review before promoting facts or decisions to project memory.'
+        );
       }
       if (step.stepType === 'critique') {
         promptLines.push(
@@ -792,15 +860,23 @@ export class WorkflowService {
     // 2. Retrieve ranked context package for prompt compilation
     const retrieval = await this.retrievalService.retrieveContext(run.projectId, run.taskId || undefined, 3000);
 
-    // Gather prior completed step outputs inside this workflow run
-    const priorResponsesRes = await this.db.query<any>(
-      `SELECT ar.workflow_step_id, ws.title, ws.name, ar.provider, ar.raw_content
-       FROM assistant_responses ar
-       LEFT JOIN workflow_steps ws ON ws.id = ar.workflow_step_id
-       WHERE ar.workflow_run_id = $1 AND ar.workflow_step_id != $2
-       ORDER BY ar.created_at ASC;`,
-      [run.id, step.id]
-    );
+    // Gather ONLY transitive upstream dependency outputs (no sibling leakage into independent comparison!)
+    const ancestorIds = await this.getUpstreamAncestorStepIds(run.id, step);
+    let priorResponsesRows: any[] = [];
+    if (ancestorIds.length > 0) {
+      const placeholders = ancestorIds.map((_, i) => `$${i + 3}`).join(', ');
+      const priorResponsesRes = await this.db.query<any>(
+        `SELECT ar.workflow_step_id, ws.title, ws.name, ar.provider, ar.verification_status, ar.raw_content
+         FROM assistant_responses ar
+         JOIN workflow_steps ws ON ws.id = ar.workflow_step_id
+         WHERE ar.workflow_run_id = $1
+           AND ar.project_id = $2
+           AND ar.workflow_step_id IN (${placeholders})
+         ORDER BY ar.created_at ASC;`,
+        [run.id, run.projectId, ...ancestorIds]
+      );
+      priorResponsesRows = priorResponsesRes.rows;
+    }
 
     const taskProposal = (step.contextPackage as any)?.taskProposal;
     const promptLines: string[] = [
@@ -823,14 +899,23 @@ export class WorkflowService {
         promptLines.push(`- ${c}`);
       }
     }
-    if (priorResponsesRes.rows.length > 0) {
-      promptLines.push('', '## Outputs from Prior Workflow Steps:');
-      for (const pr of priorResponsesRes.rows) {
+    if (priorResponsesRows.length > 0) {
+      promptLines.push('', '## Outputs from Required Upstream Steps (Unverified unless explicitly confirmed):');
+      for (const pr of priorResponsesRows) {
         const label = pr.title || pr.name || pr.workflow_step_id;
-        promptLines.push(`### ${label} (${pr.provider})`);
+        promptLines.push(`### ${label} (Provider: ${pr.provider}, Status: ${pr.verification_status})`);
         promptLines.push(String(pr.raw_content || '').slice(0, 4000));
         promptLines.push('');
       }
+    }
+    if (step.stepType === 'comparison' && priorResponsesRows.length >= 2) {
+      promptLines.push(
+        '',
+        '## Synthesis & Conflict-Preservation Requirements:',
+        '1. Explicitly attribute every claim to its originating provider.',
+        '2. Preserve disagreements, trade-offs, and conflicting claims — do NOT silently erase conflicts.',
+        '3. Highlight areas requiring human review before promoting facts or decisions to project memory.'
+      );
     }
     if (step.stepType === 'critique') {
       promptLines.push(
@@ -1142,7 +1227,7 @@ export class WorkflowService {
     }
 
     return await this.db.withTransaction(async (client) => {
-      const runner = client || this.db;
+      const runner: SqliteDatabase = client || this.db;
       const now = new Date().toISOString();
 
       // Ensure step is in_progress so scheduler can complete it (handles claimed, awaiting_input, ready)
@@ -1183,20 +1268,28 @@ export class WorkflowService {
         };
       }
 
-      const pendingSteps = steps.filter((s: WorkflowStep) => s.status === 'pending' || s.status === 'ready');
+      const stepStatusMap = new Map<string, WorkflowStepStatus>(steps.map(s => [s.id, s.status]));
+      const activeOrWaitingSteps = steps.filter((s: WorkflowStep) => s.status === 'awaiting_input' || s.status === 'in_progress' || s.status === 'claimed');
+      const eligiblePendingSteps = steps.filter(
+        (s: WorkflowStep) =>
+          (s.status === 'pending' || s.status === 'ready') &&
+          (s.dependsOnStepIds || []).every(depId => stepStatusMap.get(depId) === 'completed')
+      );
 
-      if (pendingSteps.length === 0) {
-        // All steps completed!
-        await runner.query(`
-          UPDATE workflow_runs
-          SET status = 'completed', completed_at = $1, updated_at = $1
-          WHERE id = $2;
-        `, [now, runId]);
+      if (eligiblePendingSteps.length === 0) {
+        if (activeOrWaitingSteps.length === 0) {
+          // All steps truly finished!
+          await runner.query(`
+            UPDATE workflow_runs
+            SET status = 'completed', completed_at = $1, updated_at = $1
+            WHERE id = $2;
+          `, [now, runId]);
+        }
 
         const finalRunRes = await runner.query('SELECT * FROM workflow_runs WHERE id = $1;', [runId]);
         return {
           run: this.mapRowToRun(finalRunRes.rows[0]),
-          nextStep: null,
+          nextStep: activeOrWaitingSteps[0] || null,
           awaitingReview: false,
           executionRecord,
           evidenceRecord,
@@ -1204,19 +1297,69 @@ export class WorkflowService {
         };
       }
 
-      // Next step (legacy template runs)
-      const nextStep = pendingSteps[0];
+      // Next dependency-satisfied step (legacy template runs)
+      const nextStep = eligiblePendingSteps[0];
 
-      // Prepare context for next step including prior response
+      // Prepare context for next step using transitive upstream outputs (never leak independent sibling branches!)
       const runRes = await runner.query('SELECT * FROM workflow_runs WHERE id = $1;', [runId]);
       const run = this.mapRowToRun(runRes.rows[0]);
 
       const retrieval = await this.retrievalService.retrieveContext(run.projectId, run.taskId || undefined, 3000);
       let stepPrompt = retrieval.compiledPrompt;
 
-      // If next step is critique, inject prior output into prompt explicitly
-      if (nextStep.stepType === 'critique') {
-        stepPrompt += `\n\n## Content Submitted for Critique & Review:\n\`\`\`\n${responseContent}\n\`\`\`\n\n## Review Requirements:\n1. Verify against all established constraints.\n2. Identify any unsupported factual claims.\n3. Report risks or missing requirements.`;
+      // Resolve transitive ancestor IDs from in-memory steps
+      const stepById = new Map<string, WorkflowStep>(steps.map(s => [s.id, s]));
+      const ancestorIds: string[] = [];
+      const visitedAncestors = new Set<string>();
+      const queue = [...(nextStep.dependsOnStepIds || [])];
+      while (queue.length > 0) {
+        const currId = queue.shift()!;
+        if (visitedAncestors.has(currId)) continue;
+        visitedAncestors.add(currId);
+        ancestorIds.push(currId);
+        const parentStep = stepById.get(currId);
+        if (parentStep?.dependsOnStepIds) {
+          for (const gp of parentStep.dependsOnStepIds) {
+            if (!visitedAncestors.has(gp)) queue.push(gp);
+          }
+        }
+      }
+
+      if (ancestorIds.length > 0) {
+        const placeholders = ancestorIds.map((_, i) => `$${i + 3}`).join(', ');
+        const upRespRes = await runner.query<any>(
+          `SELECT ar.workflow_step_id, ar.provider, ar.verification_status, ar.raw_content
+           FROM assistant_responses ar
+           WHERE ar.workflow_run_id = $1 AND ar.project_id = $2 AND ar.workflow_step_id IN (${placeholders})
+           ORDER BY ar.created_at ASC;`,
+          [runId, run.projectId, ...ancestorIds]
+        );
+        const upstreamBlocks: string[] = [];
+        const seenSteps = new Set<string>();
+        for (const r of upRespRes.rows) {
+          seenSteps.add(r.workflow_step_id);
+          const sTitle = stepById.get(r.workflow_step_id)?.title || stepById.get(r.workflow_step_id)?.name || r.workflow_step_id;
+          upstreamBlocks.push(`### ${sTitle} (Provider: ${r.provider}, Status: ${r.verification_status})\n\`\`\`\n${r.raw_content}\n\`\`\``);
+        }
+        // Fallback for direct advanceStepWithResponse calls without assistant_responses row
+        for (const ancId of ancestorIds) {
+          if (seenSteps.has(ancId)) continue;
+          const ancStep = stepById.get(ancId);
+          const ancContent = (ancStep?.contextPackage as any)?.responseContent;
+          if (ancContent) {
+            upstreamBlocks.push(`### ${ancStep?.title || ancStep?.name || ancId} (Provider: ${ancStep?.provider || 'assistant'})\n\`\`\`\n${ancContent}\n\`\`\``);
+          }
+        }
+
+        if (nextStep.stepType === 'critique') {
+          stepPrompt += `\n\n## Content Submitted for Critique & Review:\n${upstreamBlocks.join('\n\n') || `\`\`\`\n${responseContent}\n\`\`\``}\n\n## Review Requirements:\n1. Verify against all established constraints.\n2. Identify any unsupported factual claims.\n3. Report risks or missing requirements.`;
+        } else if (nextStep.stepType === 'revision') {
+          stepPrompt += `\n\n## Original Draft & Review Critique to Address:\n${upstreamBlocks.join('\n\n')}\n\n## Revision Requirements:\n1. Address each substantiated critique finding.\n2. Preserve verified constraints and project decisions.\n3. Clearly list remaining open questions or disagreements.`;
+        } else if (nextStep.stepType === 'comparison' && upstreamBlocks.length >= 2) {
+          stepPrompt += `\n\n## Independent Assistant Outputs to Synthesize:\n${upstreamBlocks.join('\n\n')}\n\n## Synthesis & Conflict-Preservation Requirements:\n1. Attribute every claim to its originating provider.\n2. Preserve disagreements and conflicting claims explicitly — do NOT silently merge them as verified.\n3. Recommend concrete next steps for human review.`;
+        } else if (upstreamBlocks.length > 0) {
+          stepPrompt += `\n\n## Required Upstream Outputs:\n${upstreamBlocks.join('\n\n')}`;
+        }
       }
 
       await runner.query(`
@@ -1340,9 +1483,9 @@ export class WorkflowService {
     promptPrepared?: string;
     contextPackage?: Record<string, unknown>;
   }> {
-    const p1 = (assignments['Executor'] || assignments['Primary Assistant'] || assignments['Author'] || 'chatgpt') as ProviderId;
-    const p2 = (assignments['Comparative Assistant'] || assignments['Critique Reviewer'] || assignments['Architect'] || 'claude') as ProviderId;
-    const p3 = (assignments['Synthesizer'] || assignments['Reviser'] || assignments['Quality Assurance'] || 'gemini') as ProviderId;
+    const p1 = (assignments['primary'] || assignments['Executor'] || assignments['Primary Assistant'] || assignments['Author'] || 'chatgpt') as ProviderId;
+    const p2 = (assignments['reviewer'] || assignments['Comparative Assistant'] || assignments['Critique Reviewer'] || assignments['Architect'] || 'claude') as ProviderId;
+    const p3 = (assignments['specialist'] || assignments['Synthesizer'] || assignments['Reviser'] || assignments['Quality Assurance'] || 'gemini') as ProviderId;
 
     switch (templateType) {
       case 'single_assistant':

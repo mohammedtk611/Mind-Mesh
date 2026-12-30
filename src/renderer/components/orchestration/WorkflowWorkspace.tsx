@@ -161,7 +161,9 @@ export const WorkflowWorkspace: React.FC = () => {
   const [ollamaChecking, setOllamaChecking] = useState(false);
   const [ollamaConfigOpen, setOllamaConfigOpen] = useState(false);
   const [ollamaModelByStep, setOllamaModelByStep] = useState<Record<string, string>>({});
+  const [ollamaDefaultModel, setOllamaDefaultModel] = useState<string>('');
   const [ollamaError, setOllamaError] = useState<string | null>(null);
+  const [cancellingStepId, setCancellingStepId] = useState<string | null>(null);
 
   // Step Context Preview Drawer
   const [contextPreviewModal, setContextPreviewModal] = useState<StepContextPreviewDto | null>(null);
@@ -204,6 +206,18 @@ export const WorkflowWorkspace: React.FC = () => {
 
   // Conflicts State
   const [conflicts, setConflicts] = useState<Conflict[]>([]);
+
+  // Reset stale workflow/context state when active project changes
+  useEffect(() => {
+    setSelectedRunId(null);
+    setSelectedRunDetails(null);
+    setStepIntegrityMap({});
+    setSelectedResponseId(null);
+    setActiveReviews([]);
+    setContextPreviewModal(null);
+    setStatusError(null);
+    setStatusMessage(null);
+  }, [activeProjectId]);
 
   // Load project runs, tasks, responses, and conflicts
   const loadData = useCallback(async () => {
@@ -299,6 +313,7 @@ export const WorkflowWorkspace: React.FC = () => {
       if (cfg && !overrideEndpoint) {
         setOllamaEndpoint(cfg.baseUrl);
         setOllamaTimeoutSec(Math.max(5, Math.round(cfg.defaultTimeoutMs / 1000)));
+        if (cfg.defaultModel) setOllamaDefaultModel(cfg.defaultModel);
       }
       const health = await window.mindmeshApi.providerCheckOllamaHealth(endpointToCheck);
       setOllamaHealth(health);
@@ -328,10 +343,12 @@ export const WorkflowWorkspace: React.FC = () => {
     try {
       const updated = await window.mindmeshApi.providerSetOllamaConfig({
         baseUrl: ollamaEndpoint.trim(),
-        defaultTimeoutMs: Math.max(5, Number(ollamaTimeoutSec) || 60) * 1000
+        defaultTimeoutMs: Math.max(5, Number(ollamaTimeoutSec) || 60) * 1000,
+        defaultModel: ollamaDefaultModel || undefined
       });
       setOllamaEndpoint(updated.baseUrl);
       setOllamaTimeoutSec(Math.round(updated.defaultTimeoutMs / 1000));
+      if (updated.defaultModel) setOllamaDefaultModel(updated.defaultModel);
       setOllamaConfigOpen(false);
       await refreshOllamaStatus(updated.baseUrl);
       setStatusMessage(`Updated Ollama endpoint to ${updated.baseUrl}.`);
@@ -342,13 +359,16 @@ export const WorkflowWorkspace: React.FC = () => {
 
   const handleExecuteOllamaStep = async (step: WorkflowStep) => {
     if (!window.mindmeshApi?.executionExecuteOllamaStep) return;
-    const selectedModel = ollamaModelByStep[step.id] || step.modelId || ollamaModels[0]?.name || '';
+    const selectedModel = ollamaModelByStep[step.id] || step.modelId || ollamaDefaultModel || ollamaModels[0]?.name || '';
     if (!selectedModel) {
       setStatusError('No installed Ollama model selected. Refresh Ollama status or install a model first.');
       return;
     }
     setBusyStepId(step.id);
     setStatusError(null);
+    // Persist user's last selected Ollama model cleanly
+    window.mindmeshApi.providerSetOllamaConfig?.({ defaultModel: selectedModel }).catch(() => {});
+    setOllamaDefaultModel(selectedModel);
     try {
       const res = await window.mindmeshApi.executionExecuteOllamaStep(step.id, {
         modelId: selectedModel,
@@ -372,6 +392,35 @@ export const WorkflowWorkspace: React.FC = () => {
       if (selectedRunId) await refreshSelectedRun(selectedRunId);
     } finally {
       setBusyStepId(null);
+      setCancellingStepId(null);
+    }
+  };
+
+  const handleCancelOllamaStep = async (step: WorkflowStep) => {
+    if (!window.mindmeshApi?.executionCancelOllamaStep || !selectedRunId) return;
+    setCancellingStepId(step.id);
+    setStatusError(null);
+    try {
+      // Query fresh records so we target ONLY this step's active execution record
+      const stepData = await window.mindmeshApi.executionGetStepRecords(selectedRunId, step.id);
+      const activeRec = stepData.records.find(r => r.executionType === 'local_ollama' && !['completed', 'failed', 'cancelled'].includes(r.executionState));
+      if (!activeRec) {
+        setStatusMessage('No active in-flight Ollama request found for this step.');
+        return;
+      }
+      const res = await window.mindmeshApi.executionCancelOllamaStep(activeRec.id);
+      if (res.cancelled) {
+        setStatusMessage(
+          `Cancellation requested for attempt #${activeRec.attemptNumber}. If the request was already dispatched, outcome will be marked uncertain.`
+        );
+      } else {
+        setStatusMessage(`Attempt #${activeRec.attemptNumber} is no longer active in-flight.`);
+      }
+      await refreshSelectedRun(selectedRunId);
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCancellingStepId(null);
     }
   };
 
@@ -1211,6 +1260,64 @@ export const WorkflowWorkspace: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Side-by-Side Comparison Panel when 2+ assistant outputs exist in this run */}
+                {selectedRunDetails.responses.length >= 2 && (
+                  <div
+                    style={{
+                      background: 'rgba(15, 23, 42, 0.55)',
+                      border: '1px solid rgba(56, 189, 248, 0.25)',
+                      borderRadius: '10px',
+                      padding: '14px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <h4 style={{ fontSize: '13px', fontWeight: 600, color: '#38bdf8', margin: 0 }}>
+                        Side-by-Side Output Comparison ({selectedRunDetails.responses.length} Responses)
+                      </h4>
+                      <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+                        Disagreements preserved — review before promoting to memory
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
+                      {selectedRunDetails.responses.map(resp => {
+                        const matchedStep = selectedRunDetails.steps.find(s => s.id === resp.workflowStepId);
+                        return (
+                          <div
+                            key={resp.id}
+                            style={{
+                              background: '#090d16',
+                              border: '1px solid var(--border-subtle)',
+                              borderRadius: '8px',
+                              padding: '10px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '6px'
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <strong style={{ fontSize: '12px', color: '#f8fafc' }}>
+                                {resp.provider}{resp.assistantId && resp.assistantId !== resp.provider ? ` (${resp.assistantId})` : ''}
+                              </strong>
+                              <span style={{ fontSize: '10px', color: resp.captureMethod === 'automated_api' ? '#6ee7b7' : '#fbbf24', fontWeight: 600 }}>
+                                {resp.captureMethod === 'automated_api' ? 'application_executed' : 'user_reported'}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '10px', color: '#64748b' }}>
+                              Step: {matchedStep?.title || matchedStep?.name || resp.workflowStepId || '—'} • Verification: {resp.verificationStatus} • Review: {resp.reviewStatus}
+                            </div>
+                            <pre style={{ margin: 0, fontSize: '11px', color: '#cbd5e1', whiteSpace: 'pre-wrap', maxHeight: '160px', overflowY: 'auto' }}>
+                              {resp.rawContent}
+                            </pre>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Steps Timeline / Sequence */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
                   <h4 style={{ fontSize: '13px', fontWeight: 600, color: '#cbd5e1', margin: 0 }}>
@@ -1357,7 +1464,7 @@ export const WorkflowWorkspace: React.FC = () => {
                               !['completed', 'failed', 'cancelled'].includes(selectedRunDetails.run.status) && (
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                                   <select
-                                    value={ollamaModelByStep[step.id] || step.modelId || ollamaModels[0]?.name || ''}
+                                    value={ollamaModelByStep[step.id] || step.modelId || ollamaDefaultModel || ollamaModels[0]?.name || ''}
                                     onChange={e => setOllamaModelByStep(prev => ({ ...prev, [step.id]: e.target.value }))}
                                     disabled={!ollamaHealth?.available || ollamaModels.length === 0 || busyStepId === step.id}
                                     style={{
@@ -1377,26 +1484,48 @@ export const WorkflowWorkspace: React.FC = () => {
                                       ))
                                     )}
                                   </select>
-                                  <button
-                                    onClick={() => handleExecuteOllamaStep(step)}
-                                    disabled={busyStepId === step.id || !ollamaHealth?.available || ollamaModels.length === 0}
-                                    style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      gap: '4px',
-                                      background: !ollamaHealth?.available || ollamaModels.length === 0 ? 'rgba(16, 185, 129, 0.25)' : '#10b981',
-                                      border: 'none',
-                                      color: '#fff',
-                                      borderRadius: '4px',
-                                      padding: '4px 10px',
-                                      fontSize: '11px',
-                                      fontWeight: 600,
-                                      cursor: busyStepId === step.id || !ollamaHealth?.available || ollamaModels.length === 0 ? 'not-allowed' : 'pointer'
-                                    }}
-                                    title={!ollamaHealth?.available ? 'Ollama server is unavailable' : ollamaModels.length === 0 ? 'No Ollama models installed' : 'Execute step via local Ollama API'}
-                                  >
-                                    <Play size={12} /> {busyStepId === step.id ? 'Running...' : 'Run with Ollama'}
-                                  </button>
+                                  {busyStepId === step.id ? (
+                                    <button
+                                      onClick={() => handleCancelOllamaStep(step)}
+                                      disabled={cancellingStepId === step.id}
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        background: 'rgba(239, 68, 68, 0.2)',
+                                        border: '1px solid #ef4444',
+                                        color: '#fca5a5',
+                                        borderRadius: '4px',
+                                        padding: '4px 10px',
+                                        fontSize: '11px',
+                                        fontWeight: 600,
+                                        cursor: cancellingStepId === step.id ? 'not-allowed' : 'pointer'
+                                      }}
+                                    >
+                                      <XCircle size={12} /> {cancellingStepId === step.id ? 'Cancelling...' : 'Cancel Execution'}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      onClick={() => handleExecuteOllamaStep(step)}
+                                      disabled={!ollamaHealth?.available || ollamaModels.length === 0}
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        background: !ollamaHealth?.available || ollamaModels.length === 0 ? 'rgba(16, 185, 129, 0.25)' : '#10b981',
+                                        border: 'none',
+                                        color: '#fff',
+                                        borderRadius: '4px',
+                                        padding: '4px 10px',
+                                        fontSize: '11px',
+                                        fontWeight: 600,
+                                        cursor: !ollamaHealth?.available || ollamaModels.length === 0 ? 'not-allowed' : 'pointer'
+                                      }}
+                                      title={!ollamaHealth?.available ? 'Ollama server is unavailable' : ollamaModels.length === 0 ? 'No Ollama models installed' : 'Execute step via local Ollama API'}
+                                    >
+                                      <Play size={12} /> Run with Ollama
+                                    </button>
+                                  )}
                                 </div>
                               )}
 

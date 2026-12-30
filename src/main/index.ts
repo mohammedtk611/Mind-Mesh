@@ -1717,18 +1717,37 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('provider:getOllamaConfig', async () => {
     if (!ollamaAdapter) ollamaAdapter = new OllamaAdapter();
+    const persisted = store?.getOllamaConfig();
+    if (persisted) {
+      try {
+        ollamaAdapter.configure({
+          baseUrl: persisted.baseUrl,
+          defaultTimeoutMs: persisted.defaultTimeoutMs
+        });
+      } catch (_) {}
+    }
     return {
       baseUrl: ollamaAdapter.getBaseUrl(),
-      defaultTimeoutMs: ollamaAdapter.getDefaultTimeoutMs()
+      defaultTimeoutMs: ollamaAdapter.getDefaultTimeoutMs(),
+      defaultModel: persisted?.defaultModel
     };
   });
 
-  ipcMain.handle('provider:setOllamaConfig', async (_event, config: { baseUrl?: string; defaultTimeoutMs?: number }) => {
+  ipcMain.handle('provider:setOllamaConfig', async (_event, config: { baseUrl?: string; defaultTimeoutMs?: number; defaultModel?: string }) => {
     if (!ollamaAdapter) ollamaAdapter = new OllamaAdapter();
-    ollamaAdapter.configure(config || {});
+    ollamaAdapter.configure({
+      baseUrl: config?.baseUrl,
+      defaultTimeoutMs: config?.defaultTimeoutMs
+    });
+    const persisted = store?.setOllamaConfig({
+      baseUrl: ollamaAdapter.getBaseUrl(),
+      defaultTimeoutMs: ollamaAdapter.getDefaultTimeoutMs(),
+      defaultModel: config?.defaultModel
+    });
     return {
       baseUrl: ollamaAdapter.getBaseUrl(),
-      defaultTimeoutMs: ollamaAdapter.getDefaultTimeoutMs()
+      defaultTimeoutMs: ollamaAdapter.getDefaultTimeoutMs(),
+      defaultModel: persisted?.defaultModel ?? config?.defaultModel
     };
   });
 
@@ -1766,9 +1785,31 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
   createWindow();
 
+  // Restore persisted non-secret Ollama preferences into adapter on startup
+  if (store && ollamaAdapter) {
+    try {
+      const savedOllama = store.getOllamaConfig();
+      ollamaAdapter.configure({
+        baseUrl: savedOllama.baseUrl,
+        defaultTimeoutMs: savedOllama.defaultTimeoutMs
+      });
+    } catch (_) {}
+  }
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
+
+  // Restore persisted non-secret Ollama preferences into adapter on startup
+  if (store && ollamaAdapter) {
+    try {
+      const savedOllama = store.getOllamaConfig();
+      ollamaAdapter.configure({
+        baseUrl: savedOllama.baseUrl,
+        defaultTimeoutMs: savedOllama.defaultTimeoutMs
+      });
+    } catch (_) {}
+  }
     }
   });
 });

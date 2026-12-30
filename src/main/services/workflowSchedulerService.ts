@@ -766,20 +766,35 @@ export class WorkflowSchedulerService {
       }
     }
 
-    // 5. Reviewer approval where configured
-    if (stepRow.reviewer_required === 1) {
-      const reviewRes = await runner.query<any>(
-        `SELECT * FROM reviews
-         WHERE workflow_run_id = $1 AND workflow_step_id = $2
-           AND human_approval_status = 'approved';`,
-        [workflowRunId, stepId]
+    // 5. Rejected human reviews always block completion; required reviewer approval must be satisfied
+    const rejectedReviewRes = await runner.query<any>(
+      `SELECT id FROM reviews
+       WHERE workflow_run_id = $1 AND workflow_step_id = $2
+         AND human_approval_status = 'rejected'
+       ORDER BY created_at DESC LIMIT 1;`,
+      [workflowRunId, stepId]
+    );
+    const approvedReviewRes = await runner.query<any>(
+      `SELECT id, created_at FROM reviews
+       WHERE workflow_run_id = $1 AND workflow_step_id = $2
+         AND human_approval_status = 'approved'
+       ORDER BY created_at DESC LIMIT 1;`,
+      [workflowRunId, stepId]
+    );
+
+    if (rejectedReviewRes.rows.length > 0 && approvedReviewRes.rows.length === 0) {
+      throw new Error(
+        `Cannot complete step "${stepId}": human review was rejected. Revise or re-review before completion.`
       );
+    }
+
+    if (stepRow.reviewer_required === 1) {
       const approvalRes = await runner.query<any>(
         `SELECT * FROM execution_approval_requests
          WHERE workflow_step_id = $1 AND status = 'approved';`,
         [stepId]
       );
-      if (reviewRes.rows.length === 0 && approvalRes.rows.length === 0) {
+      if (approvedReviewRes.rows.length === 0 && approvalRes.rows.length === 0) {
         throw new Error(
           `Cannot complete step "${stepId}": reviewer approval is required but not satisfied.`
         );

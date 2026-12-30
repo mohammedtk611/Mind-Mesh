@@ -724,6 +724,7 @@ export interface ProviderHealthDto {
 export interface OllamaConfigDto {
   baseUrl: string;
   defaultTimeoutMs: number;
+  defaultModel?: string;
 }
 
 export interface StepContextPreviewDto {

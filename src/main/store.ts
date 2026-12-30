@@ -9,6 +9,11 @@ interface StorageSchema {
   activeProjectId: string;
   projects: Project[];
   activities: ActivityEvent[];
+  ollamaConfig?: {
+    baseUrl: string;
+    defaultTimeoutMs: number;
+    defaultModel?: string;
+  };
 }
 
 export class AppStore {
@@ -38,7 +43,8 @@ export class AppStore {
             version: parsed.version || 1,
             activeProjectId: parsed.activeProjectId || parsed.projects[0].id,
             projects: parsed.projects,
-            activities: Array.isArray(parsed.activities) ? parsed.activities.slice(0, 100) : []
+            activities: Array.isArray(parsed.activities) ? parsed.activities.slice(0, 100) : [],
+            ollamaConfig: parsed.ollamaConfig
           };
         }
       }
@@ -208,5 +214,29 @@ export class AppStore {
   public clearActivities(): void {
     this.data.activities = [];
     this.saveData(this.data);
+  }
+
+  public getOllamaConfig(): { baseUrl: string; defaultTimeoutMs: number; defaultModel?: string } {
+    return {
+      baseUrl: this.data.ollamaConfig?.baseUrl || 'http://localhost:11434',
+      defaultTimeoutMs: this.data.ollamaConfig?.defaultTimeoutMs || 60_000,
+      defaultModel: this.data.ollamaConfig?.defaultModel
+    };
+  }
+
+  public setOllamaConfig(config: { baseUrl?: string; defaultTimeoutMs?: number; defaultModel?: string }): {
+    baseUrl: string;
+    defaultTimeoutMs: number;
+    defaultModel?: string;
+  } {
+    const current = this.getOllamaConfig();
+    const next = {
+      baseUrl: config.baseUrl !== undefined ? config.baseUrl : current.baseUrl,
+      defaultTimeoutMs: config.defaultTimeoutMs !== undefined ? config.defaultTimeoutMs : current.defaultTimeoutMs,
+      defaultModel: config.defaultModel !== undefined ? config.defaultModel : current.defaultModel
+    };
+    this.data.ollamaConfig = next;
+    this.saveData(this.data);
+    return next;
   }
 }
